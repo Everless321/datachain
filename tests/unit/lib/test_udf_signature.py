@@ -12,6 +12,8 @@ from datachain.lib.udf_signature import (
     UdfSignature,
     UdfSignatureError,
     _resolve_annotation,
+    has_iterator_return_annotation,
+    is_iterator_annotation,
 )
 
 
@@ -282,3 +284,114 @@ SelfAlias = "SelfAlias"
 
 def test_resolve_annotation_keeps_self_referencing_string():
     assert _resolve_annotation("SelfAlias", func_str) == "SelfAlias"
+
+
+@pytest.mark.parametrize(
+    ("ret_type", "expected"),
+    [
+        (list[str], {"s1": str}),
+        (t.List[str], {"s1": str}),  # noqa: UP006
+        (list[int], {"s1": int}),
+        (list[list[int]], {"s1": list[int]}),
+        (list[str | None], {"s1": str | None}),
+        (list[tuple[str, int]], {"s1_0": str, "s1_1": int}),
+    ],
+)
+def test_flat_map_list_return_annotations(ret_type, expected):
+    def fn(p1):
+        return []
+
+    fn.__annotations__["return"] = ret_type
+    sign = UdfSignature.parse("test", {"s1": fn}, is_generator=True, is_flat_map=True)
+    assert sign.output_schema.values == expected
+
+
+def test_flat_map_bare_list_requires_explicit_output_type():
+    def fn(p1) -> list:
+        return [p1]
+
+    with pytest.raises(
+        UdfSignatureError, match=r"unparameterized 'list'.*pass a type via output="
+    ):
+        UdfSignature.parse("test", {"s1": fn}, is_generator=True, is_flat_map=True)
+
+    with pytest.raises(
+        UdfSignatureError, match=r"unparameterized 'list'.*pass a type via output="
+    ):
+        UdfSignature.parse(
+            "test", {}, func=fn, output="s1", is_generator=True, is_flat_map=True
+        )
+
+    sign = UdfSignature.parse(
+        "test", {"s1": fn}, output=int, is_generator=True, is_flat_map=True
+    )
+    assert sign.output_schema.values == {"s1": int}
+
+
+@pytest.mark.parametrize(
+    "ret_type",
+    [
+        list[str] | None,
+        t.Optional[list[str]],  # noqa: UP045
+        str,
+        bytes,
+        dict[str, int],
+        int,
+        set[str],
+    ],
+)
+def test_flat_map_rejects_non_list_non_iterator_annotations(ret_type):
+    def fn(p1):
+        return p1
+
+    fn.__annotations__["return"] = ret_type
+    with pytest.raises(UdfSignatureError, match=r"Iterator/Generator or list\[T\]"):
+        UdfSignature.parse("test", {"s1": fn}, is_generator=True, is_flat_map=True)
+
+
+def test_gen_still_rejects_list_return_annotation():
+    def fn(p1) -> list[str]:
+        return [p1]
+
+    with pytest.raises(
+        UdfSignatureError, match="cannot be used in generator/aggregator"
+    ):
+        UdfSignature.parse("test", {"s1": fn}, is_generator=True, is_flat_map=False)
+
+
+def test_iterator_annotation_excludes_iterable_models_and_checks_type_alias():
+    class IterModel(BaseModel):
+        value: str
+
+        def __iter__(self):  # type: ignore[override]
+            yield self.value
+
+        def __next__(self):
+            raise StopIteration
+
+    assert not is_iterator_annotation(IterModel)
+
+    def make_model(p1: str) -> IterModel:
+        return IterModel(value=p1)
+
+    assert not has_iterator_return_annotation(make_model)
+
+    def opt_iter(p1: str) -> Iterator[str] | None:
+        return iter(p1)
+
+    def tup_iter(p1: str) -> tuple[str, Iterator[str]]:
+        return p1, iter(p1)
+
+    assert has_iterator_return_annotation(opt_iter)
+    assert has_iterator_return_annotation(tup_iter)
+
+    type_alias = getattr(t, "TypeAliasType", None)
+    if type_alias is not None:
+        iter_alias = type_alias("IterTokens", Iterator[str])
+        assert is_iterator_annotation(iter_alias)
+
+        def iter_aliased(p1: str):
+            return iter(p1)
+
+        iter_aliased.__annotations__["return"] = iter_alias
+        assert has_iterator_return_annotation(iter_aliased)

@@ -1,3 +1,5 @@
+import functools
+import typing as t
 from collections.abc import Iterator
 
 import pyarrow as pa
@@ -748,3 +750,326 @@ def test_flat_map_clickhouse_sql_explicit_labels_and_join_order(test_session):
     assert " AS sys__rand" in full_sql
     assert " AS id" in full_sql
     assert " AS text" in full_sql
+
+
+def test_flat_map_list_return_annotations(test_session):
+    s = test_session
+
+    def tokenize(text: str) -> list[str]:
+        return text.split()
+
+    def tokenize_typing(text: str) -> t.List[str]:  # noqa: UP006
+        return text.split()
+
+    def nums(id: int) -> list[int]:
+        return [id, id * 10]
+
+    def boxes(id: int) -> list[BBox]:
+        return [BBox(cls="car", conf=0.9)] if id == 1 else []
+
+    def nested(id: int) -> list[list[int]]:
+        return [[id, id + 1], [id * 10]]
+
+    def pairs(id: int) -> list[tuple[str, int]]:
+        return [(f"v{id}", id), (f"v{id * 2}", id * 2)]
+
+    def opt_items(text: str) -> list[str | None]:
+        return [text, None] if text else []
+
+    def str_ann(text: str) -> "list[str]":
+        return text.split()
+
+    base = dc.read_values(id=[1, 2], text=["a b", ""], session=s)
+
+    # Same function works as 1:1 list[str] in map() and 1:N str rows in flat_map().
+    mapped = base.map(tokens=tokenize)
+    assert mapped.schema["tokens"] == list[str]
+    assert mapped.order_by("id").to_values("tokens") == [["a", "b"], []]
+
+    for fn in (tokenize, tokenize_typing, str_ann):
+        fm = base.flat_map(tok=fn)
+        assert fm.schema == {**base.schema, "tok": str}
+        assert fm.order_by("id", "tok").to_list("id", "tok") == [(1, "a"), (1, "b")]
+
+    # Empty list with keep_empty=True + index
+    kept = base.flat_map(tok=tokenize, keep_empty=True, index="pos")
+    assert kept.schema == {**base.schema, "tok": str | None, "pos": int | None}
+    assert kept.order_by("id", "pos").to_list("id", "tok", "pos") == [
+        (1, "a", 0),
+        (1, "b", 1),
+        (2, None, None),
+    ]
+
+    # Explicit matching output={"tok": str}
+    explicit = base.flat_map(tokenize, output={"tok": str})
+    assert explicit.order_by("id", "tok").to_list("id", "tok") == [(1, "a"), (1, "b")]
+
+    # list[int]
+    assert base.select("id").flat_map(n=nums).order_by("id", "n").to_list() == [
+        (1, 1),
+        (1, 10),
+        (2, 2),
+        (2, 20),
+    ]
+
+    # list[DataModel]
+    c_box = base.select("id").flat_map(box=boxes)
+    assert c_box.schema == {"id": int, "box": BBox}
+    assert c_box.to_list() == [(1, BBox(cls="car", conf=0.9))]
+
+    # list[list[int]] does NOT double-flatten
+    c_nested = base.select("id").filter(C("id") == 1).flat_map(arr=nested)
+    assert c_nested.schema == {"id": int, "arr": list[int]}
+    assert c_nested.to_values("arr") == [[1, 2], [10]]
+
+    # Untyped lambda returning list[list[str]] with explicit output=list[str]
+    c_lam = base.filter(C("id") == 1).flat_map(
+        words=lambda text: [text.split()], output=list[str]
+    )
+    assert c_lam.schema["words"] == list[str]
+    assert c_lam.to_values("words") == [["a", "b"]]
+
+    # list[tuple[str, int]]: suffix unpacking, dict output, and list output
+    one = base.select("id").filter(C("id") == 1)
+    assert one.flat_map(p=pairs).order_by("p_1").to_list() == [
+        (1, "v1", 1),
+        (1, "v2", 2),
+    ]
+    assert one.flat_map(pairs, output={"a": str, "b": int}).order_by("b").to_list() == [
+        (1, "v1", 1),
+        (1, "v2", 2),
+    ]
+    assert one.flat_map(pairs, output=["a", "b"]).order_by("b").to_list() == [
+        (1, "v1", 1),
+        (1, "v2", 2),
+    ]
+
+    # list[str | None]
+    c_opt = base.flat_map(item=opt_items, index="idx")
+    assert c_opt.schema == {**base.schema, "item": str | None, "idx": int}
+    assert c_opt.order_by("idx").to_list("id", "item", "idx") == [
+        (1, "a b", 0),
+        (1, None, 1),
+    ]
+
+    # Generator subclass returning list[str] + partial + callable instance
+    class ListGen(Generator):
+        def process(self, text: str) -> list[str]:
+            return text.split()
+
+    class CallableList:
+        def __call__(self, text: str) -> list[str]:
+            return text.split()
+
+    def sep_split(sep: str, text: str) -> list[str]:
+        return [p for p in text.split(sep) if p]
+
+    for fn_obj in (
+        ListGen(),
+        CallableList(),
+        functools.partial(sep_split, " "),
+    ):
+        assert base.flat_map(tok=fn_obj).order_by("id", "tok").to_list("id", "tok") == [
+            (1, "a"),
+            (1, "b"),
+        ]
+
+    # Bare unparameterized list works when explicit output type is given
+    def bare_list(id: int) -> list:
+        return [id]
+
+    assert one.flat_map(n=bare_list, output=int).to_list() == [(1, 1)]
+
+
+def test_flat_map_list_validation_and_gen_strictness(test_session):
+    base = dc.read_values(id=[1], text=["hi"], session=test_session)
+
+    def bare_list(text: str) -> list:
+        return text.split()
+
+    with pytest.raises(PE, match=r"unparameterized 'list'.*pass a type via output="):
+        base.flat_map(tok=bare_list)
+    with pytest.raises(PE, match=r"unparameterized 'list'.*pass a type via output="):
+        base.flat_map(bare_list, output="tok")
+
+    def opt_list(text: str) -> list[str] | None:
+        return text.split()
+
+    def ret_str(text: str) -> str:
+        return text
+
+    def ret_bytes(text: str) -> bytes:
+        return text.encode()
+
+    def ret_dict(text: str) -> dict[str, int]:
+        return {text: 1}
+
+    def ret_int(id: int) -> int:
+        return id
+
+    def ret_set(text: str) -> set[str]:
+        return set(text.split())
+
+    for bad in (opt_list, ret_str, ret_bytes, ret_dict, ret_int, ret_set):
+        with pytest.raises(PE, match=r"Iterator/Generator or list\[T\]"):
+            base.flat_map(out=bad)
+        with pytest.raises(PE, match=r"Iterator/Generator or list\[T\]"):
+            base.flat_map(out=bad, output=str)
+
+    # gen() and agg() retain strict Iterator/Generator-only contract
+    def tok_list(text: str) -> list[str]:
+        return text.split()
+
+    with pytest.raises(PE, match="cannot be used in generator/aggregator"):
+        base.gen(tok=tok_list)
+    with pytest.raises(PE, match="cannot be used in generator/aggregator"):
+        base.agg(tok=tok_list, partition_by="id")
+
+
+def test_flat_map_singleton_tuple_save_and_reload(test_session):
+    def emit_union(x: str) -> list[tuple[int | str]]:
+        return [("str",), ("int",), ("ab",), (42,)]
+
+    saved_union = (
+        dc.read_values(x=["ab"], session=test_session)
+        .flat_map(y=emit_union, index="pos")
+        .save("fm_singleton_union")
+    )
+    assert saved_union.order_by("pos").to_list() == [
+        ("ab", "str", 0),
+        ("ab", "int", 1),
+        ("ab", "ab", 2),
+        ("ab", 42, 3),
+    ]
+    assert dc.read_dataset("fm_singleton_union", session=test_session).order_by(
+        "pos"
+    ).to_list() == [
+        ("ab", "str", 0),
+        ("ab", "int", 1),
+        ("ab", "ab", 2),
+        ("ab", 42, 3),
+    ]
+
+    def emit_model(id: int) -> list[tuple[Box]]:
+        return [(Box(a="x", b=id),)] if id == 1 else []
+
+    saved_model = (
+        dc.read_values(id=[1, 2], session=test_session)
+        .flat_map(box=emit_model, keep_empty=True, index="pos")
+        .save("fm_singleton_model")
+    )
+    assert saved_model.order_by("id", "pos").to_list() == [
+        (1, Box(a="x", b=1), 0),
+        (2, None, None),
+    ]
+    assert dc.read_dataset("fm_singleton_model", session=test_session).order_by(
+        "id", "pos"
+    ).to_list() == [
+        (1, Box(a="x", b=1), 0),
+        (2, None, None),
+    ]
+
+
+def test_flat_map_output_arity_and_duplicates(test_session):
+    base = dc.read_values(text=["ab"], session=test_session)
+
+    def pairs(text: str) -> list[tuple[str, int]]:
+        return [(text, len(text))]
+
+    def iter_pairs(text: str) -> Iterator[tuple[str, int]]:
+        yield (text, len(text))
+
+    def words(text: str) -> list[str]:
+        return text.split()
+
+    for fn in (pairs, iter_pairs):
+        with pytest.raises(PE, match="returns tuples of 2 values"):
+            base.flat_map(fn, output={"a": str})
+        with pytest.raises(PE, match="returns tuples of 2 values"):
+            base.flat_map(p=fn, output=str)
+        with pytest.raises(PE, match="does not match"):
+            base.flat_map(fn, output=["a"])
+        with pytest.raises(PE, match="returns tuples of 2 values"):
+            base.flat_map(fn, output={"a": str, "b": int, "c": float})
+        with pytest.raises(PE, match="duplicate output signal name"):
+            base.flat_map(fn, output=["a", "a"])
+
+    with pytest.raises(PE, match="returns single element type 'str'"):
+        base.flat_map(words, output={"a": str, "b": str})
+    with pytest.raises(PE, match="duplicate output signal name"):
+        base.flat_map(words, output=["a", "a"])
+
+    # Cover DataModel with list[Model] and list[tuple[int, Model]] still allowed
+    class CoverBox(DataModel):
+        box: Box
+        extra: str
+
+    def emit_cover(text: str) -> list[CoverBox]:
+        return [CoverBox(box=Box(a=text, b=1), extra="ok")]
+
+    assert base.flat_map(emit_cover, output={"box": Box, "extra": str}).to_list() == [
+        ("ab", Box(a="ab", b=1), "ok")
+    ]
+
+
+def test_flat_map_runtime_shape_guard_and_edge_annotations(test_session):
+    base = dc.read_values(text=["one"], session=test_session)
+
+    def make_bad(val):
+        return lambda text: val
+
+    for bad_ret in ("one", b"abc", bytearray(b"abc"), {"a": 1}, 42, Box(a="x", b=1)):
+        with pytest.raises(UdfError, match=r"flat_map\(\) expects an iterable"):
+            base.flat_map(out=make_bad(bad_ret), output=str).to_list()
+
+    # None preserves 0-item behavior (and 1 empty row with keep_empty=True)
+    def ret_none(text: str) -> list[str]:
+        return None  # type: ignore[return-value]
+
+    assert base.flat_map(out=ret_none).to_list() == []
+    assert base.flat_map(out=ret_none, keep_empty=True, index="pos").to_list() == [
+        ("one", None, None)
+    ]
+
+    # Async generator rejected cleanly in flat_map()
+    async def async_gen(text: str):
+        yield text
+
+    with pytest.raises(PE, match="async generator"):
+        base.flat_map(out=async_gen)
+    with pytest.raises(PE, match="async generator"):
+        base.flat_map(out=async_gen, output=str)
+
+    # Postponed local model annotation works with explicit output=Local
+    class Local(DataModel):
+        name: str
+
+    def emit_local(text: str) -> "list[Local]":
+        return [Local(name=text)]
+
+    def emit_elem_str(text: str) -> list["Local"]:
+        return [Local(name=text)]
+
+    for local_fn in (emit_local, emit_elem_str):
+        with pytest.raises(PE, match=r"unresolved.*output="):
+            base.flat_map(item=local_fn)
+        with pytest.raises(PE, match=r"unresolved.*output="):
+            base.flat_map(local_fn, output="item")
+        assert base.flat_map(item=local_fn, output=Local).to_list() == [
+            ("one", Local(name="one"))
+        ]
+        assert base.flat_map(local_fn, output={"item": Local}).to_list() == [
+            ("one", Local(name="one"))
+        ]
+
+    # PEP 695 TypeAliasType supported in flat_map() and map()
+    type_alias = getattr(t, "TypeAliasType", None)
+    if type_alias is not None:
+        tokens_alias = type_alias("Tokens", list[str])
+
+        def tok_alias(text: str):
+            return text.split()
+
+        tok_alias.__annotations__["return"] = tokens_alias
+        assert base.flat_map(tok=tok_alias).to_list() == [("one", "one")]
+        assert base.map(tok=tok_alias).to_list() == [("one", ["one"])]

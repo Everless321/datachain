@@ -406,6 +406,17 @@ def test_callable_name_udf_like():
     assert callable_name(u) == "MyUDF"
 
 
+def test_callable_name_class():
+    from datachain.lib.udf import Generator
+
+    class MyGen(Generator):
+        def process(self, x: str):
+            yield x
+
+    assert callable_name(MyGen) == "MyGen"
+    assert callable_name(MyGen()) == "MyGen"
+
+
 @pytest.mark.parametrize(
     "obj, expected",
     [

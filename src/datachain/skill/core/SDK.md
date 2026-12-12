@@ -235,10 +235,12 @@ Lineage is tracked automatically when a chain reads one dataset and saves anothe
    columns (e.g., nested fields like "file.path"). Prefer matching function parameter
    names to column names when possible.
 
-   `.flat_map()` and `.gen()` need an explicit `-> Iterator[T]` — not a bare return, not `Iterator`,
-   not `Iterator[Any]`; a missing annotation collapses the saved schema to str over
-   every row. `T` is a primitive or a Pydantic model declared at module level, never
-   nested inside the function or imported lazily.
+   `.flat_map()` accepts an explicit `-> Iterator[T]` or `-> list[T]` (while `.gen()`
+   requires `-> Iterator[T]`) — not a bare return, not `Iterator`, not `list`, not
+   `Iterator[Any]`; a missing annotation collapses the saved schema to str over every
+   row. `T` is a primitive or a Pydantic model declared at module level, never nested
+   inside the function or imported lazily. (With `.map()`, `-> list[T]` keeps one list
+   column per row; generators and `Iterator` returns are rejected.)
 
 3. AVOID FILE OBJECT WHEN CONTENT NOT NEEDED: Passing a File object to a UDF
     downloads the full content, even if the UDF only reads metadata. This applies

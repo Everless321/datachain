@@ -32,7 +32,7 @@ Runs a function on a batch of records per call, such as a model that encodes man
 
 ### Flat mapper: flat_map()
 
-Expands each record into multiple records while keeping all existing columns — one PDF yields many chunks, one image yields many detections. Use `keep_empty=True` to keep parent rows that yield zero items, and `index=` to add a 0-based per-parent item index.
+Expands each record into multiple records while keeping all existing columns — one PDF yields many chunks, one image yields many detections. Functions passed to `flat_map()` can either yield items (`-> Iterator[T]`) or return a list (`-> list[T]`); in contrast, `map()` is strictly 1:1 (returning `list[T]` keeps a single list column, and generators/iterators are rejected). Use `keep_empty=True` to keep parent rows that yield zero items, and `index=` to add a 0-based per-parent item index.
 
 ```python
 from collections.abc import Iterator

@@ -902,10 +902,12 @@ class SignalSchema:
                     else:
                         flat.extend(_obj_values(obj))
                 return tuple(flat)
+            if size == 1 and not (isinstance(result, tuple) and len(result) != 1):
+                return flatten_value(
+                    result[0] if isinstance(result, tuple) else result, annos[0]
+                )
             if isinstance(result, tuple):
                 return result
-            if size == 1:
-                return flatten_value(result, annos[0])
             return tuple(
                 _cover_values(result, annos)
                 if isinstance(result, BaseModel)

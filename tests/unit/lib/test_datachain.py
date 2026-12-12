@@ -1,7 +1,9 @@
 import contextlib
 import datetime as dt
 import enum
+import functools
 import hashlib
+import inspect
 import io
 import json
 import math
@@ -8566,3 +8568,329 @@ def test_save_refuses_colliding_dict_keys_inside_a_collection(
 def test_skip_execution_raises_with_its_reason():
     with pytest.raises(dc.DataChainSkipException, match="No new data"):
         dc.skip_execution("No new data")
+
+
+def _dec_gen(fn):
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+    return wrapped
+
+
+def _gen_typed(name: str) -> Iterator[str]:
+    yield from name.split()
+
+
+def _gen_with_sep(name: str, sep: str) -> Iterator[str]:
+    yield from name.split(sep)
+
+
+class _GenCallable:
+    def __call__(self, name: str) -> Iterator[str]:
+        yield from name.split()
+
+
+class _SomeTestGen(dc.Generator):
+    def process(self, name: str) -> Iterator[str]:
+        yield from name.split()
+
+
+def test_map_rejects_generators_and_iterators_at_build_time(test_session):
+    chain = dc.read_values(name=["a b"], session=test_session)
+
+    def gen_untyped(name):
+        yield from name.split()
+
+    def iter_typed(name: str) -> Iterator[str]:
+        return iter(name.split())
+
+    def iter_unparam(name: str) -> Iterator:
+        return iter(name.split())
+
+    def gen_abc(name: str) -> Generator[str, None, None]:
+        return (w for w in name.split())
+
+    def iter_str_ann(name: str) -> "Iterator[str]":
+        return iter(name.split())
+
+    class UntypedGenCallable:
+        def __call__(self, name):
+            yield from name.split()
+
+    class BadMapperGen(dc.Mapper):
+        def process(self, name: str) -> Iterator[str]:
+            yield from name.split()
+
+    class BadMapperIter(dc.Mapper):
+        def process(self, name: str) -> Iterator[str]:
+            return iter(name.split())
+
+    class GenSpec(BoundSpec):
+        def bind(self, ctx: BindContext):
+            return _gen_typed
+
+        def input_columns(self):
+            return ["name"]
+
+        @property
+        def output_count(self):
+            return 1
+
+    cases = [
+        _gen_typed,
+        gen_untyped,
+        iter_typed,
+        iter_unparam,
+        gen_abc,
+        iter_str_ann,
+        functools.partial(_gen_with_sep, sep=" "),
+        _dec_gen(_gen_typed),
+        _GenCallable(),
+        UntypedGenCallable(),
+        functools.partial(_GenCallable()),
+        BadMapperGen(),
+        BadMapperIter(),
+        GenSpec(),
+    ]
+    for bad in cases:
+        with pytest.raises(DataChainParamsError, match=r"\.flat_map") as exc_kw:
+            chain.map(tok=bad)
+        msg = str(exc_kw.value)
+        assert ".gen(" in msg
+        assert "list[...]" in msg
+
+        with pytest.raises(DataChainParamsError, match=r"\.flat_map"):
+            chain.map(bad, output="tok")
+
+    with pytest.raises(DataChainParamsError, match=r"\.flat_map"):
+        chain.map(_gen_typed, output=list[str])
+
+    for gen_cls_or_inst in (_SomeTestGen(), _SomeTestGen):
+        with pytest.raises(
+            DataChainParamsError, match=r"\.flat_map\(\.\.\.\)"
+        ) as exc_g:
+            chain.map(tok=gen_cls_or_inst)
+        assert ".gen(...)" in str(exc_g.value)
+
+    # Named function gets executable call hint; partial/callable/unnamed get ...
+    with pytest.raises(DataChainParamsError, match=r"\.flat_map\(tok=_gen_typed\)"):
+        chain.map(tok=_gen_typed)
+    with pytest.raises(DataChainParamsError, match=r"\.flat_map\(\.\.\.\)"):
+        chain.map(_gen_typed, output="tok")
+    with pytest.raises(DataChainParamsError, match=r"\.flat_map\(\.\.\.\)"):
+        chain.map(tok=functools.partial(_gen_with_sep, sep=" "))
+    with pytest.raises(DataChainParamsError, match=r"\.flat_map\(\.\.\.\)"):
+        chain.map(tok=_GenCallable())
+
+    # Mapper subclasses with generator process() get a migration message
+    for mapper_inst in (BadMapperGen(), BadMapperIter()):
+        with pytest.raises(DataChainParamsError, match="Generator") as exc_mp:
+            chain.map(tok=mapper_inst)
+        assert ".flat_map(...)" in str(exc_mp.value)
+        assert "list[...]" in str(exc_mp.value)
+
+
+def test_map_decorated_wrappers_and_edge_annotations(test_session):
+    chain = dc.read_values(name=["a b"], session=test_session)
+
+    # @functools.wraps(gen) wrapper that collects into a list must SUCCEED in map()
+    def words(name: str):
+        yield from name.split()
+
+    @functools.wraps(words)
+    def collected(name: str):
+        return list(words(name))
+
+    assert chain.map(tokens=collected, output=list[str]).to_values("tokens") == [
+        ["a", "b"]
+    ]
+    assert chain.map(tokens=functools.partial(collected), output=list[str]).to_values(
+        "tokens"
+    ) == [["a", "b"]]
+
+    class CollectedMapper(dc.Mapper):
+        process = staticmethod(collected)
+
+    assert chain.map(tokens=CollectedMapper(), output=list[str]).to_values(
+        "tokens"
+    ) == [["a", "b"]]
+
+    # Wrapper around typed generator with explicit __signature__ or own list[str] anno
+    @functools.wraps(_gen_typed)
+    def collected_sig(name: str):
+        return list(_gen_typed(name))
+
+    collected_sig.__signature__ = inspect.signature(_gen_typed).replace(
+        return_annotation=list[str]
+    )
+    assert chain.map(tokens=collected_sig).to_values("tokens") == [["a", "b"]]
+
+    def _wraps_own_anno(fn):
+        def wrapper(*args, **kwargs) -> list[str]:
+            return list(fn(*args, **kwargs))
+
+        functools.update_wrapper(
+            wrapper, fn, assigned=("__module__", "__name__", "__qualname__", "__doc__")
+        )
+        return wrapper
+
+    collected_own = _wraps_own_anno(_gen_typed)
+    assert chain.map(tokens=collected_own).to_values("tokens") == [["a", "b"]]
+
+    # @functools.wraps(scalar) generator wrapper must be REJECTED in map()
+    def scalar(name: str) -> str:
+        return name.upper()
+
+    @functools.wraps(scalar)
+    def gen_wrap(name: str):
+        yield scalar(name)
+
+    with pytest.raises(DataChainParamsError, match=r"is a generator function"):
+        chain.map(tok=gen_wrap)
+    with pytest.raises(DataChainParamsError, match=r"is a generator function"):
+        chain.map(tok=gen_wrap, output=str)
+
+    # Optional/tuple Iterator annotations are rejected in map() with iterator hint
+    def opt_iter(name: str) -> Iterator[str] | None:
+        return iter(name.split())
+
+    def tup_iter(name: str) -> tuple[str, Iterator[str]]:
+        return name, iter(name.split())
+
+    for bad_iter in (opt_iter, tup_iter):
+        with pytest.raises(DataChainParamsError, match=r"\.flat_map"):
+            chain.map(tok=bad_iter)
+        with pytest.raises(DataChainParamsError, match=r"\.flat_map"):
+            chain.map(tok=bad_iter, output=str)
+
+    # Async generator functions get a dedicated unsupported diagnostic
+    async def async_gen(name: str):
+        yield name
+
+    with pytest.raises(DataChainParamsError, match="async generator") as exc_ag:
+        chain.map(tok=async_gen)
+    assert ".flat_map" not in str(exc_ag.value)
+    with pytest.raises(DataChainParamsError, match="async generator"):
+        chain.map(tok=async_gen, output=str)
+    with pytest.raises(DataChainParamsError, match="async generator"):
+        chain.map(tok=async_gen, upper=lambda name: name.upper())
+
+    # DataModel implementing __iter__ / __next__ is valid in map() (not an Iterator)
+    class IterModel(DataModel):
+        text: str
+
+        def __iter__(self):  # type: ignore[override]
+            yield self.text
+
+        def __next__(self):
+            raise StopIteration
+
+    def make_iter_model(name: str) -> IterModel:
+        return IterModel(text=name)
+
+    assert chain.map(m=make_iter_model).to_values("m") == [IterModel(text="a b")]
+    assert chain.map(m=lambda name: IterModel(text=name), output=IterModel).to_values(
+        "m"
+    ) == [IterModel(text="a b")]
+
+
+def test_map_multi_signal_rejects_generators_and_preserves_lists(test_session):
+    chain = dc.read_values(name=["a b"], session=test_session)
+
+    def gen_untyped(name):
+        yield from name.split()
+
+    def iter_typed(name: str) -> Iterator[str]:
+        return iter(name.split())
+
+    class GenSpec(BoundSpec):
+        def bind(self, ctx: BindContext):
+            return _gen_typed
+
+        def input_columns(self):
+            return ["name"]
+
+        @property
+        def output_count(self):
+            return 1
+
+    for bad in (
+        _gen_typed,
+        gen_untyped,
+        iter_typed,
+        _SomeTestGen(),
+        _SomeTestGen,
+        functools.partial(_gen_with_sep, sep=" "),
+        _GenCallable(),
+        GenSpec(),
+    ):
+        with pytest.raises(DataChainParamsError, match=r"use \.flat_map") as exc_m:
+            chain.map(tok=bad, upper=lambda name: name.upper())
+        msg = str(exc_m.value)
+        assert ".gen(" in msg
+        assert ".map(" in msg
+
+    # Valid 1:1 list[T] returns are preserved in map()
+    def tokenize_list(name: str) -> list[str]:
+        return name.split()
+
+    assert chain.map(tokens=tokenize_list).to_values("tokens") == [["a", "b"]]
+    assert chain.map(tokens=lambda name: name.split(), output=list[str]).to_values(
+        "tokens"
+    ) == [["a", "b"]]
+
+
+def test_map_runtime_iterator_fallback(test_session):
+    chain = dc.read_values(name=["a b"], session=test_session)
+
+    class EmptyModel(DataModel):
+        pass
+
+    class SizedIter(Iterator):
+        def __init__(self, items):
+            self._items = iter(items)
+
+        def __len__(self) -> int:
+            return 2
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self._items)
+
+    def untyped_iter(name):
+        return iter(name.split())
+
+    for bad_chain in (
+        chain.map(tok=lambda name: (w for w in name.split())),
+        chain.map(tok=untyped_iter, output=list[str]),
+        chain.map(tok=lambda name: iter(name.split()), output=int | str),
+        chain.map(lambda name: (w for w in name.split()), output={"a": str, "b": str}),
+        chain.map(
+            tok=lambda name: (w for w in name.split()),
+            upper=lambda name: name.upper(),
+        ),
+        chain.map(tok=lambda name: iter([("k", 1)]), output=dict),
+        chain.map(empty=lambda name: iter([1]), output=EmptyModel),
+        chain.map(tok=lambda name: (name, iter(name)), output=str),
+        chain.map(lambda name: (name, iter(name)), output={"a": str, "b": EmptyModel}),
+        chain.map(lambda name: SizedIter(name.split()), output={"a": str, "b": str}),
+        chain.map(lambda name: [name, iter(name)], output={"a": str, "b": int | str}),
+        chain.map(lambda name: (name, "ok", iter(name)), output={"a": str, "b": str}),
+    ):
+        with pytest.raises(UdfError, match=r"use \.flat_map\(\)") as exc:
+            bad_chain.to_list()
+        msg = str(exc.value)
+        assert ".gen()" in msg
+        assert "return a list" in msg
+
+    # Dependent multi-signal: downstream must not fail with AttributeError before hint
+    dep_chain = chain.map(
+        tokens=lambda name: iter(name.split()),
+        upper=lambda tokens: tokens.upper(),
+    )
+    with pytest.raises(UdfError, match=r"entry 'tokens'.*\.flat_map\(\)") as exc_dep:
+        dep_chain.to_list()
+    assert ".gen()" in str(exc_dep.value)

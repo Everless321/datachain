@@ -144,7 +144,9 @@ def apply_flat_map(
                 f"flat_map() requires a Generator instance; got {type(fn).__name__}"
             )
 
-    udf_obj = chain._udf_to_obj(Generator, func, params, output, signal_map)
+    udf_obj = chain._udf_to_obj(
+        Generator, func, params, output, signal_map, is_flat_map=True
+    )
     udf_obj.udf_kind = "flat_map"
     if keep_empty:
         udf_obj.output, udf_obj._reject_record_batch = _promote_keep_empty_schema(

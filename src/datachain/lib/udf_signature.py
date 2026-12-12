@@ -1,16 +1,32 @@
+import ast
 import inspect
-from collections.abc import Callable, Generator, Iterator, Sequence
+import types
+import typing
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
-from typing import Any, ForwardRef, get_args, get_origin, get_type_hints
+from typing import (
+    Annotated,
+    Any,
+    ForwardRef,
+    Optional,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
+
+from pydantic import BaseModel
 
 from datachain.lib.data_model import (
     DataType,
     DataTypeNames,
     is_chain_type,
+    unwrap_optional,
     validate_chain_type,
 )
+from datachain.lib.model_store import ModelStore
 from datachain.lib.signal_schema import SignalSchema
 from datachain.lib.udf import UDFBase, reject_var_params
 from datachain.lib.utils import (
@@ -22,22 +38,223 @@ from datachain.lib.utils import (
 )
 from datachain.query.schema import DEFAULT_DELIMITER
 
+_TYPE_ALIAS_TYPE = getattr(typing, "TypeAliasType", None)
 
-def _resolve_annotation(anno: Any, func: Callable) -> Any:
-    """Resolve one annotation using the callable's module namespace."""
-    target = inspect.unwrap(func)
-    while isinstance(target, partial):
-        target = inspect.unwrap(target.func)
-    if not hasattr(target, "__globals__"):
-        target = inspect.unwrap(target.__call__)
-    namespace = getattr(target, "__globals__", {})
+
+def _unwrap_alias(anno: Any) -> Any:
+    """Unwrap PEP 695 ``TypeAliasType`` and ``Annotated`` wrappers."""
+    seen: set[int] = set()
+    while id(anno) not in seen:
+        seen.add(id(anno))
+        if _TYPE_ALIAS_TYPE is not None and isinstance(anno, _TYPE_ALIAS_TYPE):
+            anno = anno.__value__
+            continue
+        if get_origin(anno) is Annotated:
+            anno = get_args(anno)[0]
+            continue
+        break
+    return anno
+
+
+def _execution_target(func: Any) -> Any:
+    """Unwrap ``AbstractUDF.process``, ``functools.partial``, and callable
+    instances down to the callable actually executed (without following
+    ``__wrapped__``)."""
+    target = func
+    seen: set[int] = set()
+    while id(target) not in seen:
+        seen.add(id(target))
+        if isinstance(target, AbstractUDF):
+            target = target.process
+            continue
+        if isinstance(target, partial):
+            target = target.func
+            continue
+        if (
+            not inspect.isroutine(target)
+            and not isinstance(target, type)
+            and callable(target)
+        ):
+            target = target.__call__
+            continue
+        return target
+    return target
+
+
+def _unwrap_callable(func: Any) -> Any:
+    """Unwrap decorators, ``functools.partial``, ``AbstractUDF.process``,
+    and callable instances down to the underlying routine or type."""
+    target = func
+    seen: set[int] = set()
+    while id(target) not in seen:
+        seen.add(id(target))
+        if isinstance(target, AbstractUDF):
+            target = target.process
+            continue
+        try:
+            unwrapped = inspect.unwrap(target)
+        except ValueError:
+            return target
+        if isinstance(unwrapped, partial):
+            target = unwrapped.func
+            continue
+        if (
+            not inspect.isroutine(unwrapped)
+            and not isinstance(unwrapped, type)
+            and callable(unwrapped)
+        ):
+            target = unwrapped.__call__
+            continue
+        return unwrapped
+    return target
+
+
+def _try_resolve_in_namespace(anno: Any, namespace: dict[str, Any]) -> Any:
     try:
         resolved = get_type_hints(
             SimpleNamespace(__annotations__={"value": anno}), globalns=namespace
         )["value"]
-        return anno if isinstance(resolved, ForwardRef) else resolved
+        return None if isinstance(resolved, ForwardRef) else resolved
     except Exception:  # noqa: BLE001
-        return anno
+        return None
+
+
+def _resolve_annotation(anno: Any, func: Callable | UDFBase) -> Any:
+    """Resolve one annotation using the callable's module namespace."""
+    for candidate in (_execution_target(func), _unwrap_callable(func)):
+        resolved = _try_resolve_in_namespace(
+            anno, getattr(candidate, "__globals__", {})
+        )
+        if resolved is not None:
+            return resolved
+    return anno
+
+
+def is_generator_callable(func: Any) -> bool:
+    """Whether ``func`` (including ``partial``, ``UDF.process``, or callable
+    instances) is a Python generator function."""
+    return inspect.isgeneratorfunction(_execution_target(func))
+
+
+def is_async_generator_callable(func: Any) -> bool:
+    """Whether ``func`` (including ``partial``, ``UDF.process``, or callable
+    instances) is a Python async generator function."""
+    return inspect.isasyncgenfunction(_execution_target(func))
+
+
+def is_iterator_annotation(anno: Any) -> bool:
+    """Whether ``anno`` is an ``Iterator`` or ``Generator`` annotation."""
+    if anno is inspect.Signature.empty:
+        return False
+    anno = _unwrap_alias(anno)
+    orig = get_origin(anno)
+    cls = orig or anno
+    if not inspect.isclass(cls):
+        return False
+    try:
+        return issubclass(cls, Iterator) and not issubclass(cls, BaseModel)
+    except TypeError:
+        return False
+
+
+def _contains_iterator_annotation(anno: Any) -> bool:
+    anno = _unwrap_alias(anno)
+    if is_iterator_annotation(anno):
+        return True
+    orig = get_origin(anno)
+    if orig in (Union, types.UnionType):
+        return any(_contains_iterator_annotation(arg) for arg in get_args(anno))
+    if orig is tuple:
+        return any(
+            _contains_iterator_annotation(arg)
+            for arg in get_args(anno)
+            if arg is not Ellipsis
+        )
+    return False
+
+
+def _ast_container_kind(node: ast.AST, func: Callable | UDFBase) -> str | None:
+    kind: str | None = None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        sides = (node.left, node.right)
+        if any(_ast_container_kind(s, func) == "iterator" for s in sides):
+            kind = "iterator"
+        return kind
+    if not isinstance(node, ast.Subscript):
+        return None
+    outer = _resolve_annotation(ast.unparse(node.value), func)
+    if outer is Annotated:
+        if isinstance(node.slice, ast.Tuple) and node.slice.elts:
+            kind = _ast_container_kind(node.slice.elts[0], func)
+        return kind
+    if outer is list or get_origin(outer) is list:
+        return None if isinstance(node.slice, ast.Tuple) else "list"
+    if is_iterator_annotation(outer):
+        cls = get_origin(outer) or outer
+        valid = not isinstance(node.slice, ast.Tuple) or (
+            inspect.isclass(cls)
+            and issubclass(cls, Generator)
+            and len(node.slice.elts) == 3
+        )
+        return "iterator" if valid else None
+    if outer in (Union, Optional, types.UnionType, tuple) or get_origin(outer) in (
+        Union,
+        types.UnionType,
+        tuple,
+    ):
+        elts = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        if any(_ast_container_kind(e, func) == "iterator" for e in elts):
+            kind = "iterator"
+    return kind
+
+
+def _unresolved_container_kind(anno: Any, func: Callable | UDFBase) -> str | None:
+    """Classify an unresolved string/ForwardRef annotation's outer container
+    (``"list"`` or ``"iterator"``) without requiring element types to resolve."""
+    if isinstance(anno, ForwardRef):
+        expr = anno.__forward_arg__
+    elif isinstance(anno, str):
+        expr = anno
+    else:
+        return None
+    try:
+        node = ast.parse(expr.strip(), mode="eval").body
+    except SyntaxError:
+        return None
+    return _ast_container_kind(node, func)
+
+
+def resolved_return_annotation(func: Any, sign: inspect.Signature | None = None) -> Any:
+    """Return a callable's resolved return annotation, unwrapping type aliases and
+    preferring a wrapper's own return annotation over ``__wrapped__``."""
+    target = func.process if isinstance(func, AbstractUDF) else func
+    own_ret = inspect.signature(target, follow_wrapped=False).return_annotation
+    raw_ret = (
+        own_ret
+        if own_ret is not inspect.Signature.empty
+        else (sign or inspect.signature(target)).return_annotation
+    )
+    if raw_ret is inspect.Signature.empty:
+        return inspect.Signature.empty
+    return _unwrap_alias(_resolve_annotation(raw_ret, target))
+
+
+def has_iterator_return_annotation(func: Any) -> bool:
+    """Whether ``func`` declares an ``Iterator`` or ``Generator`` return type."""
+    target = func.process if isinstance(func, AbstractUDF) else func
+    if not callable(target):
+        return False
+    try:
+        anno = inspect.signature(target, follow_wrapped=False).return_annotation
+    except (ValueError, TypeError):
+        return False
+    if anno is inspect.Signature.empty:
+        return False
+    resolved = _resolve_annotation(anno, target)
+    return (
+        _contains_iterator_annotation(resolved)
+        or _unresolved_container_kind(resolved, target) == "iterator"
+    )
 
 
 def _param_column_types(
@@ -67,6 +284,33 @@ class UdfSignature:  # noqa: PLW1641
 
     DEFAULT_RETURN_TYPE = str
 
+    @staticmethod
+    def _resolve_udf_func(
+        chain: str,
+        signal_map: dict[str, Callable],
+        func: UDFBase | Callable | None,
+    ) -> tuple[str | None, UDFBase | Callable]:
+        keys = ", ".join(signal_map.keys())
+        if len(signal_map) > 1:
+            raise UdfSignatureError(
+                chain,
+                f"multiple signals '{keys}' are not supported in processors."
+                " Chain multiple processors instead.",
+            )
+        if len(signal_map) == 1:
+            if func is not None:
+                raise UdfSignatureError(
+                    chain,
+                    (
+                        "processor can't have signal "
+                        f"'{keys}' with function '{callable_name(func)}'"
+                    ),
+                )
+            return next(iter(signal_map.items()))
+        if func is None:
+            raise UdfSignatureError(chain, "user function is not defined")
+        return None, func
+
     @classmethod
     def parse(
         cls,
@@ -77,31 +321,9 @@ class UdfSignature:  # noqa: PLW1641
         output: DataType | Sequence[str] | dict[str, DataType] | None = None,
         is_generator: bool = True,
         is_batch_map: bool = False,
+        is_flat_map: bool = False,
     ) -> "UdfSignature":
-        keys = ", ".join(signal_map.keys())
-        if len(signal_map) > 1:
-            raise UdfSignatureError(
-                chain,
-                f"multiple signals '{keys}' are not supported in processors."
-                " Chain multiple processors instead.",
-            )
-        udf_func: UDFBase | Callable
-        if len(signal_map) == 1:
-            if func is not None:
-                raise UdfSignatureError(
-                    chain,
-                    (
-                        "processor can't have signal "
-                        f"'{keys}' with function '{callable_name(func)}'"
-                    ),
-                )
-            signal_name, udf_func = next(iter(signal_map.items()))
-        else:
-            if func is None:
-                raise UdfSignatureError(chain, "user function is not defined")
-
-            udf_func = func
-            signal_name = None
+        signal_name, udf_func = cls._resolve_udf_func(chain, signal_map, func)
 
         if not isinstance(udf_func, UDFBase) and not callable(udf_func):
             raise UdfSignatureError(
@@ -109,15 +331,30 @@ class UdfSignature:  # noqa: PLW1641
                 f"UDF '{callable_name(udf_func)}' is not callable",
             )
 
-        func_params_map_sign, func_outs_sign, is_iterator, has_return_annotation = (
-            cls._func_signature(
+        if is_flat_map and is_async_generator_callable(udf_func):
+            raise UdfSignatureError(
                 chain,
-                udf_func,
-                is_batch_map=is_batch_map,
-                ignore_return_annotation=is_batch_map
-                and bool(output)
-                and not isinstance(output, (str, Sequence)),
+                f"function '{callable_name(udf_func)}' is an async generator "
+                "function, which is not supported in flat_map(); use a synchronous "
+                "generator or return list[T] instead.",
             )
+
+        has_explicit_output_type = bool(output) and not isinstance(
+            output, (str, Sequence)
+        )
+        (
+            func_params_map_sign,
+            func_outs_sign,
+            is_iterator,
+            has_return_annotation,
+            check_output_arity,
+        ) = cls._func_signature(
+            chain,
+            udf_func,
+            is_batch_map=is_batch_map,
+            is_flat_map=is_flat_map,
+            ignore_return_annotation=is_batch_map and has_explicit_output_type,
+            allow_bare_list=is_flat_map and has_explicit_output_type,
         )
 
         reject_var_params(
@@ -126,19 +363,14 @@ class UdfSignature:  # noqa: PLW1641
             columns_explicit=params is not None,
         )
 
-        # For generators/aggregators, users must return an Iterator/Generator.
+        # For generators/aggregators, users must return an Iterator/Generator
+        # (or list[T] in flat_map()).
         # Previously, this validation only happened when `output` was not explicitly
         # provided, which allowed easy-to-miss return-shape bugs (e.g. returning a
         # tuple row instead of yielding it).
         if is_generator and has_return_annotation and not is_iterator:
-            raise UdfSignatureError(
-                chain,
-                (
-                    f"function '{callable_name(udf_func)}' cannot be used in "
-                    "generator/aggregator because it returns a type that is "
-                    "not Iterator/Generator. "
-                    f"Instead, it returns '{func_outs_sign}'"
-                ),
+            cls._validate_generator_return(
+                chain, udf_func, func_outs_sign, is_flat_map=is_flat_map
             )
 
         udf_params: dict[str, DataType | Any] = {}
@@ -157,6 +389,10 @@ class UdfSignature:  # noqa: PLW1641
             udf_output_map = UdfSignature._validate_output(
                 chain, signal_name, udf_func, func_outs_sign, output
             )
+            if check_output_arity:
+                UdfSignature._validate_generator_output_arity(
+                    chain, udf_func, func_outs_sign, udf_output_map
+                )
         else:
             if not func_outs_sign:
                 raise UdfSignatureError(
@@ -212,6 +448,12 @@ class UdfSignature:  # noqa: PLW1641
         if isinstance(output, str):
             output = [output]
         if isinstance(output, Sequence):
+            if len(set(output)) != len(output):
+                dup = next(k for k in output if output.count(k) > 1)
+                raise UdfSignatureError(
+                    chain,
+                    f"duplicate output signal name {dup!r} in output={list(output)!r}",
+                )
             if len(func_outs_sign) != len(output):
                 raise UdfSignatureError(
                     chain,
@@ -258,12 +500,243 @@ class UdfSignature:  # noqa: PLW1641
         )
 
     @staticmethod
+    def _validate_generator_output_arity(
+        chain: str,
+        func: Callable | UDFBase,
+        func_outs_sign: Sequence[Any],
+        udf_output_map: Mapping[str, Any],
+    ) -> None:
+        actual_n = len(udf_output_map)
+        if isinstance(func_outs_sign, tuple):
+            expected_n = len(func_outs_sign)
+            if actual_n < expected_n:
+                raise UdfSignatureError(
+                    chain,
+                    f"output specifies {actual_n} column(s), but function "
+                    f"'{callable_name(func)}' returns tuples of {expected_n} values",
+                )
+            if actual_n > expected_n:
+                last_inner, _ = unwrap_optional(func_outs_sign[-1])
+                if not ModelStore.is_pydantic(last_inner):
+                    raise UdfSignatureError(
+                        chain,
+                        f"output specifies {actual_n} columns, but function "
+                        f"'{callable_name(func)}' returns tuples of {expected_n} "
+                        "values",
+                    )
+        elif actual_n > 1:
+            elem = func_outs_sign[0]
+            elem_inner, _ = unwrap_optional(elem)
+            if not ModelStore.is_pydantic(elem_inner):
+                raise UdfSignatureError(
+                    chain,
+                    f"output specifies {actual_n} columns, but function "
+                    f"'{callable_name(func)}' returns single element type "
+                    f"'{type_to_str(elem)}'",
+                )
+
+    @staticmethod
+    def _validate_generator_return(
+        chain: str,
+        udf_func: UDFBase | Callable,
+        func_outs_sign: Sequence[type],
+        *,
+        is_flat_map: bool,
+    ) -> None:
+        reason = (
+            "flat_map() because it returns a type that is not "
+            "Iterator/Generator or list[T]"
+            if is_flat_map
+            else "generator/aggregator because it returns a type that is "
+            "not Iterator/Generator"
+        )
+        raise UdfSignatureError(
+            chain,
+            f"function '{callable_name(udf_func)}' cannot be used in {reason}. "
+            f"Instead, it returns '{func_outs_sign}'",
+        )
+
+    @staticmethod
+    def _unwrap_iterator_return(
+        chain: str,
+        func: Callable | UDFBase,
+        anno: Any,
+    ) -> Any:
+        args = get_args(anno)
+        if len(args) == 0:
+            # For Iterator / typing.Iterator without type args,
+            # default to DEFAULT_RETURN_TYPE
+            return UdfSignature.DEFAULT_RETURN_TYPE
+        iter_cls = get_origin(anno) or anno
+        # typing.Generator[T, S, R] has 3 args; allow that shape
+        if len(args) > 1 and not (
+            inspect.isclass(iter_cls)
+            and issubclass(iter_cls, Generator)
+            and len(args) == 3
+        ):
+            raise UdfSignatureError(
+                chain,
+                (
+                    f"function '{callable_name(func)}' should return "
+                    f"iterator with a single value while '{args}' are specified"
+                ),
+            )
+        return args[0]
+
+    @staticmethod
+    def _unwrap_list_return(
+        chain: str,
+        func: Callable | UDFBase,
+        anno: Any,
+        *,
+        allow_bare_list: bool,
+    ) -> Any:
+        args = get_args(anno)
+        if len(args) == 0:
+            if not allow_bare_list:
+                raise UdfSignatureError(
+                    chain,
+                    f"flat_map() function {callable_name(func)!r} returns "
+                    "unparameterized 'list'; annotate the element type as "
+                    "list[T] (or Iterator[T]) or pass a type via output=",
+                )
+            return UdfSignature.DEFAULT_RETURN_TYPE
+        if len(args) > 1:
+            raise UdfSignatureError(
+                chain,
+                (
+                    f"function '{callable_name(func)}' should return list with "
+                    f"a single element type while '{args}' are specified"
+                ),
+            )
+        return args[0]
+
+    @staticmethod
+    def _batch_map_error(chain: str, func: Callable | UDFBase, anno: Any) -> Any:
+        raise UdfSignatureError(
+            chain,
+            f"batch_map() function {callable_name(func)!r} must return "
+            f"list[T] or Iterator[T], where T describes one row; got {anno}. "
+            "For embeddings, return list[list[float]]; "
+            "use map() for scalar functions or output= "
+            "to specify the output row type",
+        )
+
+    @classmethod
+    def _parse_unresolved_return(
+        cls,
+        chain: str,
+        func: Callable | UDFBase,
+        anno: Any,
+        *,
+        is_batch_map: bool,
+        is_flat_map: bool,
+        allow_bare_list: bool,
+    ) -> tuple[Sequence[type], bool]:
+        if is_batch_map:
+            cls._batch_map_error(chain, func, anno)
+        container_kind = _unresolved_container_kind(anno, func)
+        if is_flat_map and container_kind == "list":
+            if not allow_bare_list:
+                raise UdfSignatureError(
+                    chain,
+                    f"flat_map() function {callable_name(func)!r} has unresolved "
+                    f"list return annotation {anno!r}; pass a concrete type via "
+                    "output=",
+                )
+            return [UdfSignature.DEFAULT_RETURN_TYPE], True
+        if container_kind == "iterator" and allow_bare_list:
+            return [UdfSignature.DEFAULT_RETURN_TYPE], True
+        return [anno], False
+
+    @classmethod
+    def _parse_return_annotation(
+        cls,
+        chain: str,
+        func: Callable | UDFBase,
+        anno: Any,
+        *,
+        is_batch_map: bool,
+        is_flat_map: bool,
+        allow_bare_list: bool,
+    ) -> tuple[Sequence[type], bool, bool]:
+        if anno == inspect.Signature.empty:
+            return [UdfSignature.DEFAULT_RETURN_TYPE], False, False
+        if isinstance(anno, (str, ForwardRef)):
+            types_out, is_iter = cls._parse_unresolved_return(
+                chain,
+                func,
+                anno,
+                is_batch_map=is_batch_map,
+                is_flat_map=is_flat_map,
+                allow_bare_list=allow_bare_list,
+            )
+            return types_out, is_iter, False
+
+        orig = get_origin(anno)
+        is_iter_type = is_iterator_annotation(anno)
+        is_list_type = anno is list or orig is list
+        is_iterator = False
+        known_elem_shape = False
+
+        if is_batch_map and orig is list and get_args(anno):
+            anno = _unwrap_alias(get_args(anno)[0])
+        elif is_batch_map and not is_iter_type:
+            cls._batch_map_error(chain, func, anno)
+        elif is_flat_map and is_list_type:
+            is_iterator = True
+            raw_args = get_args(anno)
+            anno = _unwrap_alias(
+                cls._unwrap_list_return(
+                    chain, func, anno, allow_bare_list=allow_bare_list
+                )
+            )
+            if isinstance(anno, (str, ForwardRef)):
+                if not allow_bare_list:
+                    raise UdfSignatureError(
+                        chain,
+                        f"flat_map() function {callable_name(func)!r} has "
+                        f"unresolved element annotation {anno!r}; pass a concrete "
+                        "type via output=",
+                    )
+                anno = UdfSignature.DEFAULT_RETURN_TYPE
+            elif raw_args:
+                known_elem_shape = anno is not tuple and anno is not Any
+        elif is_iter_type:
+            is_iterator = True
+            raw_args = get_args(anno)
+            anno = _unwrap_alias(cls._unwrap_iterator_return(chain, func, anno))
+            if raw_args:
+                known_elem_shape = anno is not tuple and anno is not Any
+
+        orig = get_origin(anno)
+        if orig and orig is tuple:
+            args = get_args(anno)
+            if not args or Ellipsis in args:
+                known_elem_shape = False
+            output_types: Sequence[type] = tuple(_unwrap_alias(a) for a in args)
+        else:
+            output_types = [anno]
+
+        if not output_types:
+            return [UdfSignature.DEFAULT_RETURN_TYPE], is_iterator, False
+        check_arity = (
+            is_flat_map
+            and known_elem_shape
+            and (is_list_type or isinstance(output_types, tuple))
+        )
+        return output_types, is_iterator, check_arity
+
+    @classmethod
     def _func_signature(
+        cls,
         chain: str,
         udf_func: Callable | UDFBase,
         is_batch_map: bool = False,
         ignore_return_annotation: bool = False,
-    ) -> tuple[dict[str, type], Sequence[type], bool, bool]:
+        is_flat_map: bool = False,
+        allow_bare_list: bool = False,
+    ) -> tuple[dict[str, type], Sequence[type], bool, bool, bool]:
         if isinstance(udf_func, AbstractUDF):
             func = udf_func.process  # type: ignore[unreachable]
         else:
@@ -274,65 +747,24 @@ class UdfSignature:  # noqa: PLW1641
             prm.name: _resolve_annotation(prm.annotation, func)
             for prm in sign.parameters.values()
         }
-        is_iterator = False
-
         anno = (
             inspect.Signature.empty
             if ignore_return_annotation
-            else _resolve_annotation(sign.return_annotation, func)
+            else resolved_return_annotation(func, sign)
         )
         has_return_annotation = anno != inspect.Signature.empty
-        if anno == inspect.Signature.empty:
-            output_types: list[type] = []
-        else:
-            orig = get_origin(anno)
-            iter_cls = orig or anno
-            is_iter_type = inspect.isclass(iter_cls) and issubclass(iter_cls, Iterator)
-            if is_batch_map and orig is list and get_args(anno):
-                anno = get_args(anno)[0]
-                orig = get_origin(anno)
-            elif is_batch_map and not is_iter_type:
-                raise UdfSignatureError(
-                    chain,
-                    f"batch_map() function {callable_name(func)!r} must return "
-                    f"list[T] or Iterator[T], where T describes one row; got {anno}. "
-                    "For embeddings, return list[list[float]]; "
-                    "use map() for scalar functions or output= "
-                    "to specify the output row type",
-                )
-            elif is_iter_type:
-                args = get_args(anno)
-                # For Iterator / typing.Iterator without type args,
-                # default to DEFAULT_RETURN_TYPE
-                if len(args) == 0:
-                    is_iterator = True
-                    anno = UdfSignature.DEFAULT_RETURN_TYPE
-                    orig = get_origin(anno)
-                else:
-                    # typing.Generator[T, S, R] has 3 args; allow that shape
-                    if len(args) > 1 and not (
-                        inspect.isclass(iter_cls)
-                        and issubclass(iter_cls, Generator)
-                        and len(args) == 3
-                    ):
-                        raise UdfSignatureError(
-                            chain,
-                            (
-                                f"function '{callable_name(func)}' should return "
-                                "iterator with a single value while "
-                                f"'{args}' are specified"
-                            ),
-                        )
-                    is_iterator = True
-                    anno = args[0]
-                    orig = get_origin(anno)
-
-            if orig and orig is tuple:
-                output_types = tuple(get_args(anno))  # type: ignore[assignment]
-            else:
-                output_types = [anno]
-
-        if not output_types:
-            output_types = [UdfSignature.DEFAULT_RETURN_TYPE]
-
-        return input_map, output_types, is_iterator, has_return_annotation
+        output_types, is_iterator, check_output_arity = cls._parse_return_annotation(
+            chain,
+            func,
+            anno,
+            is_batch_map=is_batch_map,
+            is_flat_map=is_flat_map,
+            allow_bare_list=allow_bare_list,
+        )
+        return (
+            input_map,
+            output_types,
+            is_iterator,
+            has_return_annotation,
+            check_output_arity,
+        )

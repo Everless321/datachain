@@ -64,6 +64,10 @@ def callable_name(obj: object) -> str:
         # __name__ exists for functions/methods; includes "<lambda>" for lambdas
         return obj.__name__  # type: ignore[attr-defined]
 
+    # Classes (including UDFBase subclasses)
+    if isinstance(obj, type):
+        return obj.__name__
+
     # Generic callable object
     if callable(obj):
         return obj.__class__.__name__

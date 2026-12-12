@@ -10,6 +10,7 @@ import warnings
 from collections.abc import Callable, Iterator, Sequence
 from collections.abc import Generator as IteratorGenerator
 from contextlib import closing
+from functools import partial
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -79,12 +80,16 @@ from datachain.lib.udf import (
 from datachain.lib.udf_signature import (
     UdfSignature,
     _param_column_types,
-    _resolve_annotation,
+    has_iterator_return_annotation,
+    is_async_generator_callable,
+    is_generator_callable,
+    resolved_return_annotation,
 )
 from datachain.lib.utils import (
     DataChainColumnError,
     DataChainParamsError,
     assert_unique_export_columns,
+    callable_name,
 )
 from datachain.progress import tqdm
 from datachain.project import Project
@@ -1182,7 +1187,9 @@ class DataChain:
         """Apply a function to each row to create new signals. The function should
         return a new object for each row. It returns a chain itself with new signals.
 
-        Input-output relationship: 1:1. For lists of rows per call, use
+        Input-output relationship: 1:1. Returning `list[T]` stores one list
+        column per row. For 1:N row expansion, use `flat_map()` (keeps parent
+        columns) or `gen()` (replaces schema). For lists of rows per call, use
         `batch_map()`.
 
         Parameters:
@@ -1298,6 +1305,88 @@ class DataChain:
                 f"{method}() entry {name!r} is not callable. {hint}"
             )
 
+    @staticmethod
+    def _validate_map_callables(
+        func: Callable | UDFBase | None,
+        signal_map: dict[str, Any],
+    ) -> None:
+        entries: list[tuple[str | None, Any]] = []
+        if func is not None:
+            entries.append((None, func))
+        entries.extend(signal_map.items())
+        multi = len(signal_map) > 1
+        for name, fn in entries:
+            display = fn
+            while isinstance(display, partial):
+                display = display.func
+            fn_name = callable_name(display)
+            target_desc = f"entry {name!r} ({fn_name!r})" if name else f"{fn_name!r}"
+
+            if is_async_generator_callable(fn):
+                if multi:
+                    raise DataChainParamsError(
+                        f"map() entry {name!r} ({fn_name!r}) is an async generator "
+                        "function, which is not supported; use a synchronous "
+                        "function or synchronous generator instead."
+                    )
+                raise DataChainParamsError(
+                    f"map() does not support async generator functions "
+                    f"({target_desc}); use a synchronous function or synchronous "
+                    "generator instead."
+                )
+
+            if isinstance(fn, Generator) or (
+                isinstance(fn, type) and issubclass(fn, Generator)
+            ):
+                reason = "is a Generator"
+                list_hint = ""
+            elif is_generator_callable(fn):
+                reason = "is a generator function"
+                list_hint = (
+                    " To keep one list column, return list[...] instead of yielding."
+                )
+            elif has_iterator_return_annotation(fn):
+                reason = "returns an Iterator"
+                list_hint = " To keep one list column, return list[...] instead."
+            else:
+                continue
+
+            if isinstance(fn, Mapper):
+                if multi:
+                    raise DataChainParamsError(
+                        f"map() entry {name!r} ({fn_name!r}) is a Mapper whose "
+                        f"process() {reason}; multi-signal .map() cannot expand rows "
+                        "— switch to a Generator subclass or generator function with "
+                        ".flat_map(...) (or .gen(...)) in a separate step and "
+                        ".map(...) for the remaining signals, or return list[...] from "
+                        "process() to keep one list column."
+                    )
+                raise DataChainParamsError(
+                    f"map() expects one result per input row (1:1), but "
+                    f"{target_desc} is a Mapper whose process() {reason}. Switch to "
+                    "a Generator subclass or generator function with .flat_map(...) "
+                    "(or .gen(...)), or return list[...] from process() to keep one "
+                    "list column."
+                )
+
+            can_suggest_call = (
+                name is not None and inspect.isfunction(fn) and fn_name != "<lambda>"
+            )
+            call_hint = f"{name}={fn_name}" if can_suggest_call else "..."
+            if multi:
+                raise DataChainParamsError(
+                    f"map() expects one result per input row (1:1), but entry "
+                    f"{name!r} ({fn_name!r}) {reason}; multi-signal .map() cannot "
+                    f"expand rows — use .flat_map({call_hint}) (or .gen({call_hint})) "
+                    "in a separate step and .map(...) for the remaining signals."
+                )
+            raise DataChainParamsError(
+                f"map() expects one result per input row (1:1), but {target_desc} "
+                f"{reason}. Use .flat_map({call_hint}) to emit multiple rows while "
+                f"keeping parent columns, or .gen({call_hint}) to replace columns."
+                f"{list_hint}"
+            )
+
     def _map(
         self,
         func: Callable | None,
@@ -1375,18 +1464,6 @@ class DataChain:
                     f"Use a single .{method}(...) with output={{...}} to name all "
                     "columns"
                 )
-            if not isinstance(v, BoundSpec):
-                sig_target = v.process if isinstance(v, UDFBase) else v
-                anno = _resolve_annotation(
-                    inspect.signature(sig_target).return_annotation, sig_target
-                )
-                if anno is not inspect.Signature.empty and get_origin(anno) is tuple:
-                    raise DataChainParamsError(
-                        f"{method}() entry {k!r} returns a tuple of "
-                        f"{len(get_args(anno))} values; multi-signal .{method}() only "
-                        f"supports one output per entry. Use a single .{method}(...) "
-                        "with output={...} to name all columns"
-                    )
 
         bound_columns: dict[str, list[str]] = {}
         for k, v in signal_map.items():
@@ -1396,18 +1473,22 @@ class DataChain:
             k: self._bind_udf_settings(v, BatchMapper if batch is not None else Mapper)
             for k, v in signal_map.items()
         }
-        multi_mapper = _MultiSignalMapper(
-            bound_signal_map, bound_columns=bound_columns, batched=batch is not None
-        )
+        if batch is None:
+            self._validate_map_callables(None, bound_signal_map)
+
         output_dict: dict[str, Any] = {}
         batch_params: dict[str, dict[str, Any]] = {}
         for name, fn in bound_signal_map.items():
-            sig_target = fn.process if isinstance(fn, UDFBase) else fn
-            anno = _resolve_annotation(
-                inspect.signature(sig_target).return_annotation, sig_target
-            )
+            anno = resolved_return_annotation(fn)
+            if anno is not inspect.Signature.empty and get_origin(anno) is tuple:
+                raise DataChainParamsError(
+                    f"{method}() entry {name!r} returns a tuple of "
+                    f"{len(get_args(anno))} values; multi-signal .{method}() only "
+                    f"supports one output per entry. Use a single .{method}(...) "
+                    "with output={...} to name all columns"
+                )
             if batch is not None:
-                input_types, types, _, annotated = UdfSignature._func_signature(
+                input_types, types, _, annotated, _ = UdfSignature._func_signature(
                     self.name or "", fn, is_batch_map=True
                 )
                 batch_params[name] = (
@@ -1425,6 +1506,10 @@ class DataChain:
                 if anno is not inspect.Signature.empty
                 else UdfSignature.DEFAULT_RETURN_TYPE
             )
+
+        multi_mapper = _MultiSignalMapper(
+            bound_signal_map, bound_columns=bound_columns, batched=batch is not None
+        )
         if batch is not None:
             self._validate_batch_map_params(output_dict, batch_params)
         return self._udf_to_obj(
@@ -1459,8 +1544,12 @@ class DataChain:
     ) -> "Self":
         """Expand each row into multiple rows while keeping all existing columns.
 
-        Input-output relationship: 1:N. Use `map()` for 1:1 transformations, or
-        `gen()` when you want to emit only the new columns without parent columns.
+        Input-output relationship: 1:N. Use `map()` for 1:1 transformations
+        (where returning `list[T]` keeps one list column), or `gen()` when you
+        want to emit only the new columns without parent columns.
+
+        Accepts functions returning either an `Iterator[T]` (generator) or a
+        `list[T]` (or a `Generator` instance).
 
         - `keep_empty=False` (default): parent rows yielding zero items are
           dropped. With `keep_empty=True`, they are kept with `None` in scalar
@@ -1468,7 +1557,8 @@ class DataChain:
         - `index`: optional column name for the 0-based item index within each
           parent row (`None` only on empty rows when `keep_empty=True`, so
           checking `index` reliably identifies empty parents).
-        - Accepts one generator per call; chain `.flat_map(...)` for multiple.
+        - Accepts one generator/list function per call; chain `.flat_map(...)`
+          for multiple.
 
         Example:
             ```py
@@ -1731,6 +1821,8 @@ class DataChain:
         params: str | Sequence[str] | None,
         output: OutputType,
         signal_map: dict[str, Any],
+        *,
+        is_flat_map: bool = False,
     ) -> UDFObjT:
         is_batch = target_class.is_input_batched
         is_generator = target_class.is_output_batched
@@ -1744,6 +1836,8 @@ class DataChain:
         bound_signal_map: dict[str, Any] = {
             k: self._bind_udf_settings(v, target_class) for k, v in signal_map.items()
         }
+        if target_class is Mapper and not isinstance(bound_func, _MultiSignalMapper):
+            self._validate_map_callables(bound_func, bound_signal_map)
 
         sign = UdfSignature.parse(
             name,
@@ -1753,6 +1847,7 @@ class DataChain:
             output,
             is_generator,
             is_batch_map=issubclass(target_class, BatchMapper),
+            is_flat_map=is_flat_map,
         )
         DataModel.register(list(sign.output_schema.values.values()))
 

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 import attrs
 from fsspec import Callback
 from fsspec.callbacks import DEFAULT_CALLBACK
+from pydantic import BaseModel
 
 from datachain.asyn import AsyncMapper
 from datachain.cache import temporary_cache
@@ -225,12 +226,35 @@ class _Progress:
             self.callback.relative_update(self.pending)
 
 
+_MAP_ITERATOR_HINT = (
+    "map() expects one result per input row (1:1); use .flat_map() (or .gen()) "
+    "to emit multiple rows from an iterator, or return a list instead of an iterator."
+)
+
+_PLAIN_OUTPUT_TYPES = frozenset({str, int, float, bool, bytes, type(None)})
+
+
+def _is_iterator_value(value: Any) -> bool:
+    # DataModel / BaseModel subclasses implementing __iter__ are valid row models.
+    return isinstance(value, Iterator) and not isinstance(value, BaseModel)
+
+
+def _contains_iterator(result: Any) -> bool:
+    if _is_iterator_value(result):
+        return True
+    return isinstance(result, (tuple, list)) and any(
+        _is_iterator_value(v) for v in result
+    )
+
+
 def output_value_error(
     error: RowEncodeError,
     names: Sequence[str],
     schema: SignalSchema,
     udf_kind: str | None = None,
     num_values: int | None = None,
+    *,
+    is_input_batched: bool = False,
 ) -> UdfError:
     """The error for a value an output column cannot take."""
     name = names[error.column]
@@ -261,6 +285,8 @@ def output_value_error(
             )
         else:
             msg += "."
+    if udf_kind == "map" and not is_input_batched and _contains_iterator(error.value):
+        msg += f" {_MAP_ITERATOR_HINT}"
     return UdfError(msg)
 
 
@@ -273,14 +299,41 @@ class OutputRows:
         spec = udf.output.to_udf_spec()
         self.names = list(spec)
         self.width = len(self.names)
+        self.num_outputs = len(udf.output.values)
         self.schema = udf.output
         self.udf_kind = udf.udf_kind
+        self.is_input_batched = getattr(udf, "is_input_batched", False)
         self.flatten = udf.output.row_flattener()
         self.codec: RowCodec = warehouse.row_codec(spec.values())
 
     def __call__(self, result: Any) -> tuple:
         """One UDF result as a stored row."""
-        return self.encode(self.flatten(result))
+        check_iter = self.udf_kind == "map" and not self.is_input_batched
+        if (
+            check_iter
+            and type(result) not in _PLAIN_OUTPUT_TYPES
+            and not isinstance(result, BaseModel)
+            and (
+                isinstance(result, Iterator)
+                or (
+                    isinstance(result, tuple)
+                    and any(_is_iterator_value(v) for v in result)
+                )
+                or (
+                    self.num_outputs > 1
+                    and isinstance(result, list)
+                    and any(_is_iterator_value(v) for v in result)
+                )
+            )
+        ):
+            raise UdfError(_MAP_ITERATOR_HINT)
+        try:
+            values = self.flatten(result)
+        except (DataChainParamsError, TypeError, ValueError) as e:
+            if check_iter and _contains_iterator(result):
+                raise UdfError(f"{e} {_MAP_ITERATOR_HINT}") from e
+            raise
+        return self.encode(values)
 
     def encode(self, values: Sequence[Any]) -> tuple:
         """Leaf values as a stored row: missing trailing values are filled in,
@@ -292,7 +345,12 @@ class OutputRows:
             return self.codec.encode(values)
         except RowEncodeError as e:
             raise output_value_error(
-                e, self.names, self.schema, self.udf_kind, num_values
+                e,
+                self.names,
+                self.schema,
+                self.udf_kind,
+                num_values,
+                is_input_batched=self.is_input_batched,
             ) from e.__cause__
 
     def encode_batch(self, batch: "pa.RecordBatch") -> "pa.RecordBatch | list[tuple]":
@@ -1216,6 +1274,11 @@ class _MultiSignalMapper(Mapper):
                 result = _batch_results(
                     result, self._batch_length, f"batch_map() entry {name!r}"
                 )
+            elif _is_iterator_value(result):
+                raise UdfError(
+                    f"map() entry {name!r} returned an iterator "
+                    f"({type(result).__name__}). {_MAP_ITERATOR_HINT}"
+                )
             results[name] = result
         if self.is_input_batched:
             return list(zip(*(results[name] for name in self._signal_map), strict=True))
@@ -1389,6 +1452,14 @@ class Generator(UDFBase):
             result = self.process(*row)
             if result is None:
                 result = iter(())
+            elif self.udf_kind == "flat_map" and (
+                isinstance(result, (str, bytes, bytearray, Mapping, BaseModel))
+                or not isinstance(result, Iterable)
+            ):
+                raise UdfError(
+                    "flat_map() expects an iterable of items (or None), "
+                    f"got {type(result).__name__}"
+                )
             with safe_closing(result) as result_objs:
                 yield from _stored_rows(result_objs, key)
 
