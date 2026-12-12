@@ -409,15 +409,22 @@ class QueryStep:
             self.dataset_version,
         )
 
+    def _stored_signals(self) -> SignalSchema | None:
+        """Deserialize this version's schema without re-emitting read-time warnings."""
+        schema = self.dataset.get_version(self.dataset_version).feature_schema
+        if not schema:
+            return (
+                SignalSchema({"file": File})
+                if is_listing_dataset(self.dataset.name)
+                else None
+            )
+        return SignalSchema.deserialize(schema, warn=False)
+
     def _added_file_columns(self, table: "Table") -> list:
         """Defaults of the ``File`` columns the stored table lacks, for the
         signals of this version's schema: NULL under a NULL ``Optional[File]``."""
-        schema = self.dataset.get_version(self.dataset_version).feature_schema
-        if not schema and is_listing_dataset(self.dataset.name):
-            schema = SignalSchema({"file": File}).serialize()
-        return _added_file_columns(
-            table, SignalSchema.deserialize(schema) if schema else SignalSchema({})
-        )
+        signals = self._stored_signals()
+        return _added_file_columns(table, signals) if signals is not None else []
 
     def _step_result(
         self, table: "Table", alias_name: str | None = None
@@ -3217,25 +3224,18 @@ class DatasetQuery:
         stored table that physically lacked them."""
         cols: set[str] = set()
         if (step := self.starting_step) is not None:
-            version = step.dataset.get_version(step.dataset_version)
-            schema_dict = version.feature_schema
-            if not schema_dict and is_listing_dataset(step.dataset.name):
-                schema_dict = SignalSchema({"file": File}).serialize()
-            if schema_dict:
-                signals = SignalSchema.deserialize(schema_dict)
-                if added := signals.added_file_columns():
-                    dr = step.catalog.warehouse.dataset_rows(
-                        step.dataset, step.dataset_version
-                    )
-                    for info in added:
-                        name = DEFAULT_DELIMITER.join(info.path)
-                        parent = (
-                            DEFAULT_DELIMITER.join(info.path[:-1]) + DEFAULT_DELIMITER
-                        )
-                        if name not in dr.table.c and any(
-                            c.name.startswith(parent) for c in dr.table.c
-                        ):
-                            cols.add(name)
+            signals = step._stored_signals()
+            if signals is not None and (added := signals.added_file_columns()):
+                dr = step.catalog.warehouse.dataset_rows(
+                    step.dataset, step.dataset_version
+                )
+                for info in added:
+                    name = DEFAULT_DELIMITER.join(info.path)
+                    parent = DEFAULT_DELIMITER.join(info.path[:-1]) + DEFAULT_DELIMITER
+                    if name not in dr.table.c and any(
+                        c.name.startswith(parent) for c in dr.table.c
+                    ):
+                        cols.add(name)
         for s in self.steps:
             for sub in s.sub_queries:
                 cols |= sub._synthesized_added_file_columns()
