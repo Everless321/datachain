@@ -108,6 +108,7 @@ def _usage(response: Any) -> Usage:
             _token_int,
             (u, "cache_read_tokens", "cache_read_input_tokens", "cached_tokens"),
             (_uget(u, "prompt_tokens_details"), "cached_tokens"),
+            (_uget(u, "input_tokens_details"), "cached_tokens"),
         ),
         reasoning_tokens=_pick(
             _token_int,
