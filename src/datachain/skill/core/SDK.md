@@ -862,9 +862,13 @@ def analyze(file: dc.File, client) -> Analysis:
 Use `dc.checks.*` first for zero-token validation (`secrets`, `canary`, `pii`, `patterns`, `schema`, `media`, returning `Check(passed, rules, details, error)`), filter out flagged rows, then run `dc.evals.judge()` for rubric verdicts (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`), and use `dc.llm.*` for general generation or structured extraction. Both `secrets()` and `pii()` also accept custom bounded regexes via `patterns={...}` (with `rules=None` for custom-only scanning).
 
 ```python
-checked = dc.read_values(question=["2+2?"], answer=["4"]).map(
-    leak=dc.checks.secrets("answer")
-)
+checked = dc.read_values(
+    arm=["v1", "v2"],
+    task=["t1", "t1"],
+    question=["2+2?", "2+2?"],
+    answer=["4", "5"],
+    human_label=[True, False],
+).map(leak=dc.checks.secrets("answer"))
 scored = (
     checked.filter(dc.C("leak.passed"))
     .settings(llm="openai/gpt-4o-mini")
@@ -880,6 +884,17 @@ scored = (
 )
 # Inspect errors/abstentions separately from failed verdicts:
 errors = scored.filter(dc.C("grade.status") == "error")
+
+# Compare arms, inspect key-by-key regressions, or validate a judge against labels:
+summary = dc.evals.compare(scored, by="arm", metric="grade", baseline="v1", on="task")
+regs = (
+    dc.evals.diff(
+        scored, by="arm", baseline="v1", candidate="v2", on="task", metric="grade"
+    )
+    .filter(dc.C("change") == "regressed")
+    .order_by("delta")
+)
+report = dc.evals.validate(scored, pred="grade", gold="human_label")
 ```
 
 For storage files, pass `"file"` directly to `dc.checks.secrets("file")`, `dc.checks.pii("file")`, `dc.checks.canary("file")`, `dc.checks.patterns("file", ...)`, `dc.checks.schema("file", Model)`, or `dc.checks.media("file", mode="decode")` (`secrets`/`canary`/`patterns`/`pii` stream files, while `schema` reads the full file; secret/PII matches are redacted, and with `.settings(prefetch=0)` storage read errors are isolated in `error="read_error: ..."` with `passed=None`, or `passed=False` when partial findings were already matched before the error), `.save(...)` the result, then filter `dc.C("leak.passed") == False` and `dc.C("leak.error").isnot(None)`:

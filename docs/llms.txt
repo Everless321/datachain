@@ -42,6 +42,7 @@ Never use: `from datachain import File, C, func`
 - `.map(result=my_function)` -- Python operation per record (needs `settings(parallel=N)` for perf)
 - `.map(leak=dc.checks.secrets("col"))`, `dc.checks.canary("col")`, `dc.checks.pii("col")`, `dc.checks.patterns("col", {...})`, `dc.checks.schema("col", Model)`, `dc.checks.media("file")` -- deterministic zero-token checks returning `Check(passed, rules, details, error)` (run before LLM calls)
 - `.settings(llm="openai/gpt-4o-mini").map(grade=dc.evals.judge("col", prompt))` -- LLM judge returning `Score(value, status, reason)`
+- `dc.evals.compare(chain, by="arm", metric="grade", baseline="v1", on="task")`, `dc.evals.diff(...)`, `dc.evals.validate(chain, pred="grade", gold="label")` -- compare variants with CIs/p-values, inspect regressions key-by-key, and validate judges/checks against labels
 - `.gen(chunks=split_function)` -- expand one record to many
 - `.agg(summary=aggregate_fn, partition_by="group_col")` -- group and reduce
 - `.merge(other, on="key")` -- join two chains

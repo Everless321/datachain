@@ -410,7 +410,7 @@ durability or a fixed checkpoint interval. Do not rewrite the pipeline into a ma
 
 ### Evaluate outputs with checks and LLM judges
 
-Run zero-token `dc.checks.*` (`secrets`, `canary`, `pii`, `patterns`, `schema`, `media`) before spending tokens, use `dc.evals.judge()` for rubric grading (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`), and use `dc.llm.*` for general extraction or generation. Always `.save()` judge outputs before filtering.
+Run zero-token `dc.checks.*` (`secrets`, `canary`, `pii`, `patterns`, `schema`, `media`) before spending tokens, use `dc.evals.judge()` for rubric grading (`Score(value, status, reason)` keeps `"error"` and `"abstain"` separate from `0.0`), and use `dc.llm.*` for general extraction or generation. Always `.save()` judge outputs before filtering. Once scored, use `dc.evals.compare()` for multi-arm CIs and significance tests, `dc.evals.diff()` to inspect regressions key-by-key, and `dc.evals.validate()` to measure precision/recall/F1/kappa against ground-truth labels.
 
 ### Export
 
