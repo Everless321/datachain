@@ -237,10 +237,10 @@ windows = dc.read_mcap("s3://bucket/logs/", topics="/joint_states", duration=10)
 windows.settings(parallel=True).map(n=message_count).save("joint_windows")
 ```
 
-Per-file columns: `mcap.*` (the file), `summary.messages`, `summary.duration` (seconds), `summary.start`, `summary.end`, `summary.topics`.
-Window columns: `mcap.mcap.*` (the file), `mcap.start`, `mcap.end`, `mcap.topics`. `topics` limits what the summary counts and what windows return.
+Per-file columns: `mcap.*` (the file), `summary` (`McapSummary | None`: `messages`, `duration` in seconds, `start`, `end`, `topics`).
+Window columns: `mcap.mcap.*` (the file), `mcap.start`, `mcap.end`, `mcap.topics`. `topics` limits what the summary counts and what windows return. Use `mcap.metadata("name")` + `dc.McapSlice.windows(duration)` to slice custom episodes.
 Messages carry `topic`, `log_time`, `publish_time` and `data` (bytes); starts, ends and message times are nanoseconds. `mcap.messages(decoder_factories=[DecoderFactory()])`, with `DecoderFactory` from `mcap_ros2.decoder` or `mcap_protobuf.decoder`, fills `msg.decoded`.
-Files need a complete summary section. Windows seek only when the file has chunk indexes (MCAP writers' default); a file without them is scanned whole for every window: read it in one pass per file instead, with `mcap.messages(topics)` on the rows of `dc.read_mcap(path)`.
+Unfinalized files without a complete summary stay in the chain with `summary=None` (pass `allow_full_scan=True` to scan them). Windows seek only when the file has chunk indexes (MCAP writers' default); a file without them is scanned whole for every window: read it in one pass per file instead, with `mcap.messages(topics)` on the rows of `dc.read_mcap(path)`.
 
 ### LeRobot datasets
 

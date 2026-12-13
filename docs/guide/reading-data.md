@@ -277,7 +277,27 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 
 Times are nanoseconds.
 
-Files need a complete summary section. Windows seek only in files with chunk indexes (the MCAP writers' default); a file without them is read whole for every window, so process it in one pass per file with `mcap.messages(topics)` on the rows of `dc.read_mcap(path)`.
+Unfinalized files without a complete summary stay in the chain with `summary=None` (pass `allow_full_scan=True` to scan them from the start). Windows seek only in files with chunk indexes (the MCAP writers' default); a file without them is read whole for every window, so process it in one pass per file with `mcap.messages(topics)` on the rows of `dc.read_mcap(path)`.
+
+**Custom episodes or intervals** compose cleanly from `mcap.metadata()` (or a joined sidecar table) using `dc.McapSlice` and `.windows(duration)`:
+
+```python
+def episode_windows(mcap: dc.McapFile):
+    for rec in mcap.metadata("episode"):
+        ep = dc.McapSlice(
+            mcap=mcap,
+            start=int(rec.metadata["start_ns"]),
+            end=int(rec.metadata["end_ns"]),
+            topics=["/joint_states"],
+        )
+        for win in ep.windows(10):
+            yield rec.metadata.get("task"), win
+
+
+windows = dc.read_mcap("s3://bucket/logs/").gen(
+    episode_windows, params=["mcap"], output={"task": str | None, "mcap": dc.McapSlice}
+)
+```
 
 ## LeRobot Datasets
 

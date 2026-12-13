@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 
 def read_mcap(
-    path: str | os.PathLike[str] | list[str] | list[os.PathLike[str]],
+    path: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
     topics: str | Sequence[str] | None = None,
     duration: float | None = None,
     session: Session | None = None,
@@ -24,9 +24,10 @@ def read_mcap(
     """Generate a chain from MCAP robotics logs (ROS 2, Foxglove), `*.mcap` files.
 
     By default it emits one row per file: `mcap` (`McapFile`) and `summary`
-    (`McapSummary`), read from the file's summary section only. With `duration`
-    it emits one `mcap` (`McapSlice`) row per `duration` seconds of log time,
-    starting at the file's first message.
+    (`McapSummary | None`), read from each file's footer summary only. Files
+    without a complete summary stay in the chain with `summary=None` (unless
+    `allow_full_scan=True`). With `duration`, it emits one `mcap` (`McapSlice`)
+    row per `duration` seconds of log time, starting at each file's first message.
 
     Parameters:
         path: Storage path(s) or URI(s), e.g. `s3://bucket/logs/`. Supports globs.
@@ -38,7 +39,8 @@ def read_mcap(
         settings: Settings to use for the chain.
         allow_full_scan: If `True`, read the whole file when an MCAP has no
             complete footer summary section.
-        kwargs: Parameters to pass to `read_storage`.
+        kwargs: Parameters to pass to `read_storage` (e.g. `anon=True`,
+            `update=True`, `delta=True`; `versions="all"` is not supported).
 
     Example:
         ```py
@@ -50,36 +52,72 @@ def read_mcap(
                 print(msg.topic, msg.log_time, len(msg.data))
         ```
     """
-    from datachain.lib.mcap import McapFile, McapSlice, McapSummary, _topic_list
+    from datachain.lib.mcap import (
+        _MAX_INT64,
+        McapFile,
+        McapSlice,
+        McapSummary,
+        _duration_ns,
+        _topic_list,
+    )
 
     from .datachain import C
     from .storage import read_storage
 
-    step = None if duration is None else round(duration * 1e9)
-    if step is not None and step <= 0:
-        raise ValueError("duration must be positive")
+    step = None if duration is None else _duration_ns(duration)
+    if kwargs.get("versions") == "all":
+        raise ValueError("versions='all' is not supported by read_mcap()")
+
+    storage_uri: str | os.PathLike[str] | list[str]
+    if isinstance(path, (str, os.PathLike)):
+        storage_uri = path
+    else:
+        storage_uri = [os.fspath(p) for p in path]
+        if not storage_uri:
+            raise ValueError("At least one MCAP path is required")
+
+    storage_kwargs = dict(kwargs)
+    if storage_kwargs.get("delta") and "delta_result_on" not in storage_kwargs:
+        if "delta_on" not in storage_kwargs:
+            storage_kwargs["delta_on"] = ("file.source", "file.path")
+            storage_kwargs.setdefault(
+                "delta_compare", ("file.etag", "file.size", "file.version")
+            )
+        if storage_kwargs["delta_on"] == ("file.source", "file.path"):
+            storage_kwargs["delta_result_on"] = (
+                ("mcap.mcap.source", "mcap.mcap.path")
+                if step is not None
+                else ("mcap.source", "mcap.path")
+            )
+
     topics = _topic_list(topics)
-    chain = read_storage(path, session=session, settings=settings, **kwargs)
+    chain = read_storage(
+        storage_uri, session=session, settings=settings, **storage_kwargs
+    )
     chain = chain.filter(C("file.path").glob("*.mcap"))
 
     def rows(file: File) -> Iterator[Any]:
         mcap = McapFile(**file.model_dump())
         mcap._set_stream(file._catalog, caching_enabled=file._caching_enabled)
-        summary = mcap.summary(topics, allow_full_scan=allow_full_scan)
+        summary = mcap.summary(
+            topics, allow_missing=True, allow_full_scan=allow_full_scan
+        )
         if step is None:
             yield mcap, summary
-        elif summary.messages:
+        elif summary is not None and summary.messages:
             for start in range(summary.start, summary.end + 1, step):
                 yield McapSlice(
                     mcap=mcap,
                     start=start,
-                    end=start + step,
+                    end=min(start + step, _MAX_INT64),
                     topics=topics or [],
                     allow_full_scan=allow_full_scan,
                 )
 
     output: dict[str, Any] = (
-        {"mcap": McapSlice} if step else {"mcap": McapFile, "summary": McapSummary}
+        {"mcap": McapSlice}
+        if step
+        else {"mcap": McapFile, "summary": McapSummary | None}
     )
     return chain.gen(
         _SummaryOnly(rows, options=(topics, step, allow_full_scan)), output=output

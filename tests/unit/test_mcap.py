@@ -289,8 +289,8 @@ def test_read_mcap_allow_full_scan_and_metadata_save(tmp_dir, test_session):
 
     (nosum_dir / "nosum.mcap").write_bytes(build_mcap(**NO_SUMMARY_OPTS))
     uri = nosum_dir.as_uri()
-    with pytest.raises(FileError, match="no complete summary"):
-        dc.read_mcap(uri, session=test_session).to_list("summary")
+    assert dc.read_mcap(uri, session=test_session).to_values("summary") == [None]
+    assert dc.read_mcap(uri, duration=3, session=test_session).count() == 0
 
     [(mcap, summary)] = dc.read_mcap(
         uri, session=test_session, allow_full_scan=True
@@ -677,3 +677,31 @@ def test_mcap_slice_v2_reads_saved_v1_schema_without_allow_full_scan(
     finally:
         _drop_v1()
         ModelStore.register(McapSlice)
+
+
+def test_mcap_slice_windows(tmp_dir, test_session):
+    mcap = make_mcap_file(tmp_dir, test_session, "win.mcap", build_mcap())
+    ep = McapSlice(
+        mcap=mcap,
+        start=T0,
+        end=T0 + 5 * SEC,
+        topics=["/a"],
+        allow_full_scan=True,
+    )
+    wins = ep.windows(2)
+    assert [(w.start - T0, w.end - T0) for w in wins] == [
+        (0, 2 * SEC),
+        (2 * SEC, 4 * SEC),
+        (4 * SEC, 5 * SEC),
+    ]
+    assert all(w.topics == ["/a"] and w.allow_full_scan for w in wins)
+    assert McapSlice(mcap=mcap, start=T0, end=T0).windows(2) == []
+
+    with pytest.raises(TypeError, match="duration must be a positive number"):
+        ep.windows(True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="duration must be positive"):
+        ep.windows(0)
+    with pytest.raises(ValueError, match="duration must be positive and finite"):
+        ep.windows(float("inf"))
+    with pytest.raises(ValueError, match="int64 nanosecond range"):
+        ep.windows(1e12)

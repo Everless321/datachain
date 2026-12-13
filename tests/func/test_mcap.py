@@ -524,3 +524,101 @@ def test_summary_over_http_without_range_support_needs_complete_summary_section(
 
     with pytest.raises(FileError, match="no complete summary"):
         mcap.summary()
+
+
+def test_read_mcap_keeps_unfinalized_files_with_none_summary(tmp_dir, test_session):
+    logs = tmp_dir / "mixed"
+    logs.mkdir()
+    (logs / "ok.mcap").write_bytes(mcap_bytes())
+    buf = io.BytesIO()
+    w = McapWriter(buf, use_chunking=False)
+    w.start()
+    ch = w.register_channel("/a", "raw", 0)
+    w.add_message(ch, log_time=T0, data=b"x", publish_time=T0)
+    (logs / "crashed.mcap").write_bytes(buf.getvalue())
+
+    chain = dc.read_mcap(logs.as_uri(), session=test_session)
+    rows = dict(chain.to_list("mcap.path", "summary"))
+    assert rows["ok.mcap"] is not None and rows["ok.mcap"].messages == 14
+    assert rows["crashed.mcap"] is None
+
+    # Broken files are filterable in SQL and recoverable with allow_full_scan=True.
+    broken = chain.filter(dc.C("summary.messages").is_(None)).to_values("mcap.path")
+    assert broken == ["crashed.mcap"]
+
+    scanned = dict(
+        dc.read_mcap(logs.as_uri(), allow_full_scan=True, session=test_session).to_list(
+            "mcap.path", "summary.messages"
+        )
+    )
+    assert scanned == {"ok.mcap": 14, "crashed.mcap": 1}
+
+
+def test_read_mcap_episode_composition_delta_and_validation(tmp_dir, test_session):
+    logs = tmp_dir / "ep_logs"
+    logs.mkdir()
+    buf = io.BytesIO()
+    w = McapWriter(buf, compression=CompressionType.NONE)
+    w.start()
+    ch = w.register_channel("/a", "raw", 0)
+    for i in range(6):
+        w.add_message(ch, log_time=T0 + i * SEC, data=b"x", publish_time=T0 + i * SEC)
+    w.add_metadata(
+        "episode",
+        {"task": "pick", "start_ns": str(T0), "end_ns": str(T0 + 3 * SEC)},
+    )
+    w.add_metadata(
+        "episode",
+        {"task": "place", "start_ns": str(T0 + 3 * SEC), "end_ns": str(T0 + 6 * SEC)},
+    )
+    w.finish()
+    (logs / "run.mcap").write_bytes(buf.getvalue())
+
+    def episode_windows(mcap: McapFile):
+        for rec in mcap.metadata("episode"):
+            ep = McapSlice(
+                mcap=mcap,
+                start=int(rec.metadata["start_ns"]),
+                end=int(rec.metadata["end_ns"]),
+                topics=["/a"],
+            )
+            for win in ep.windows(2):
+                yield rec.metadata["task"], win
+
+    windows = dc.read_mcap(logs.as_uri(), session=test_session).gen(
+        episode_windows,
+        params=["mcap"],
+        output={"task": str, "mcap": McapSlice},
+    )
+    rows = windows.order_by("mcap.start").to_list("task", "mcap")
+    assert [(t, s.start - T0, s.end - T0) for t, s in rows] == [
+        ("pick", 0, 2 * SEC),
+        ("pick", 2 * SEC, 3 * SEC),
+        ("place", 3 * SEC, 5 * SEC),
+        ("place", 5 * SEC, 6 * SEC),
+    ]
+    assert [len(list(s.messages())) for _, s in rows] == [2, 1, 2, 1]
+
+    # Native delta=True works for both inventory and duration modes.
+    dc.read_mcap(logs.as_uri(), session=test_session, delta=True).save("mcap_inv_delta")
+    dc.read_mcap(logs.as_uri(), duration=3, session=test_session, delta=True).save(
+        "mcap_win_delta"
+    )
+    (logs / "run2.mcap").write_bytes(buf.getvalue())
+    inv2 = dc.read_mcap(
+        logs.as_uri(), session=test_session, delta=True, update=True
+    ).save("mcap_inv_delta")
+    win2 = dc.read_mcap(
+        logs.as_uri(), duration=3, session=test_session, delta=True, update=True
+    ).save("mcap_win_delta")
+    assert inv2.count() == 2
+    assert win2.count() == 4
+
+    # Sequence of paths & validation errors.
+    assert dc.read_mcap((logs / "run.mcap",), session=test_session).count() == 1
+    with pytest.raises(ValueError, match="At least one MCAP path"):
+        dc.read_mcap([], session=test_session)
+    with pytest.raises(ValueError, match="versions='all'"):
+        dc.read_mcap(logs.as_uri(), versions="all", session=test_session)
+    with pytest.raises(TypeError, match="duration must be a positive number"):
+        dc.read_mcap(logs.as_uri(), duration=True, session=test_session)  # type: ignore[arg-type]

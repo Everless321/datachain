@@ -1,4 +1,5 @@
 import io
+import math
 import struct
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, ClassVar, Literal, overload
@@ -10,6 +11,7 @@ from datachain.lib.file import PARTIAL_READ_BLOCK_SIZE, File, FileError
 
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
 _MAX_RECORD_SIZE = 4 * 2**30  # 4 GiB
+_MAX_INT64 = (1 << 63) - 1
 _SKIP_CHUNK_SIZE = 64 * 1024
 _MAX_SCAN_BUFFER_BYTES = 32 * 1024 * 1024
 
@@ -79,6 +81,20 @@ def _topic_list(topics: str | Sequence[str] | None) -> list[str] | None:
     if topics is None:
         return None
     return [topics] if isinstance(topics, str) else list(topics)
+
+
+def _duration_ns(duration: float) -> int:
+    if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+        raise TypeError("duration must be a positive number")
+    if not math.isfinite(duration):
+        raise ValueError("duration must be positive and finite")
+    scaled = duration * 1e9
+    if not 0 < scaled <= _MAX_INT64:
+        raise ValueError("duration must be positive and within int64 nanosecond range")
+    step = round(scaled)
+    if step <= 0 or step > _MAX_INT64:
+        raise ValueError("duration must be positive")
+    return step
 
 
 def _schema_fields(schema) -> dict[str, str]:
@@ -709,3 +725,19 @@ class McapSlice(DataModel):
             decoder_factories,
             allow_full_scan=self.allow_full_scan,
         )
+
+    def windows(self, duration: float) -> list["McapSlice"]:
+        """Split this `[start, end)` slice into `duration`-second windows."""
+        step = _duration_ns(duration)
+        if self.end <= self.start:
+            return []
+        return [
+            McapSlice(
+                mcap=self.mcap,
+                start=start,
+                end=min(start + step, self.end),
+                topics=list(self.topics),
+                allow_full_scan=self.allow_full_scan,
+            )
+            for start in range(self.start, self.end, step)
+        ]
