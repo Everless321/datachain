@@ -3,12 +3,45 @@ import os
 from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
+import attrs
+
 from datachain.lib.file import File
 from datachain.lib.udf import Generator
 from datachain.query import Session
 
 if TYPE_CHECKING:
     from .datachain import DataChain
+
+
+def _map_delta_result_on(on: str | Sequence[str], prefix: str) -> str | tuple[str, ...]:
+    if isinstance(on, str):
+        return prefix + on.removeprefix("file.") if on.startswith("file.") else on
+    return tuple(
+        prefix + k.removeprefix("file.") if k.startswith("file.") else k for k in on
+    )
+
+
+def _normalize_mcap_paths(
+    path: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
+) -> str | list[str]:
+    if isinstance(path, (bytes, bytearray)):
+        raise TypeError("path must be a string, PathLike, or sequence of paths")
+    if isinstance(path, (str, os.PathLike)):
+        uri = os.fspath(path)
+        if not isinstance(uri, str):
+            raise TypeError("path must resolve to a string path")
+        return uri
+    uris: list[str] = []
+    for p in path:
+        if isinstance(p, (bytes, bytearray)):
+            raise TypeError("path entries must be strings or PathLike objects")
+        uri = os.fspath(p)
+        if not isinstance(uri, str):
+            raise TypeError("path entries must resolve to string paths")
+        uris.append(uri)
+    if not uris:
+        raise ValueError("At least one MCAP path is required")
+    return uris
 
 
 def read_mcap(
@@ -24,10 +57,15 @@ def read_mcap(
     """Generate a chain from MCAP robotics logs (ROS 2, Foxglove), `*.mcap` files.
 
     By default it emits one row per file: `mcap` (`McapFile`) and `summary`
-    (`McapSummary | None`), read from each file's footer summary only. Files
-    without a complete summary stay in the chain with `summary=None` (unless
-    `allow_full_scan=True`). With `duration`, it emits one `mcap` (`McapSlice`)
-    row per `duration` seconds of log time, starting at each file's first message.
+    (`McapSummary | None`), read from each file's footer summary only. In this
+    mode, files without a complete summary stay in the chain with `summary=None`
+    (unless `allow_full_scan=True`). With `duration`, it emits one `mcap`
+    (`McapSlice`) row per `duration` seconds of log time, starting at each file's
+    first message; files without a usable summary yield no slices.
+
+    Under `delta=True`, changing `topics`, `duration`, or `allow_full_scan` only
+    affects new or changed files; rebuild without `delta` or save to a new dataset
+    name to reprocess unchanged files.
 
     Parameters:
         path: Storage path(s) or URI(s), e.g. `s3://bucket/logs/`. Supports globs.
@@ -68,33 +106,18 @@ def read_mcap(
     if kwargs.get("versions") == "all":
         raise ValueError("versions='all' is not supported by read_mcap()")
 
-    storage_uri: str | os.PathLike[str] | list[str]
-    if isinstance(path, (str, os.PathLike)):
-        storage_uri = path
-    else:
-        storage_uri = [os.fspath(p) for p in path]
-        if not storage_uri:
-            raise ValueError("At least one MCAP path is required")
-
-    storage_kwargs = dict(kwargs)
-    if storage_kwargs.get("delta") and "delta_result_on" not in storage_kwargs:
-        if "delta_on" not in storage_kwargs:
-            storage_kwargs["delta_on"] = ("file.source", "file.path")
-            storage_kwargs.setdefault(
-                "delta_compare", ("file.etag", "file.size", "file.version")
-            )
-        if storage_kwargs["delta_on"] == ("file.source", "file.path"):
-            storage_kwargs["delta_result_on"] = (
-                ("mcap.mcap.source", "mcap.mcap.path")
-                if step is not None
-                else ("mcap.source", "mcap.path")
-            )
-
+    storage_uri = _normalize_mcap_paths(path)
     topics = _topic_list(topics)
-    chain = read_storage(
-        storage_uri, session=session, settings=settings, **storage_kwargs
-    )
+    chain = read_storage(storage_uri, session=session, settings=settings, **kwargs)
     chain = chain.filter(C("file.path").glob("*.mcap"))
+
+    if kwargs.get("delta") and kwargs.get("delta_result_on") is None:
+        prefix = "mcap.mcap." if step is not None else "mcap."
+        for src in chain._query.delta_sources():
+            if (spec := src.delta_spec) is not None and spec.right_on is None:
+                src.delta_spec = attrs.evolve(
+                    spec, right_on=_map_delta_result_on(spec.on, prefix)
+                )
 
     def rows(file: File) -> Iterator[Any]:
         mcap = McapFile(**file.model_dump())
@@ -105,6 +128,11 @@ def read_mcap(
         if step is None:
             yield mcap, summary
         elif summary is not None and summary.messages:
+            if summary.end >= _MAX_INT64:
+                raise ValueError(
+                    f"Cannot slice MCAP {file.path!r} with timestamp at INT64_MAX "
+                    "into exclusive [start, end) windows"
+                )
             for start in range(summary.start, summary.end + 1, step):
                 yield McapSlice(
                     mcap=mcap,

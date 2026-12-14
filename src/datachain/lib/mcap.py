@@ -1,5 +1,6 @@
 import io
 import math
+import numbers
 import struct
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, ClassVar, Literal, overload
@@ -83,17 +84,27 @@ def _topic_list(topics: str | Sequence[str] | None) -> list[str] | None:
     return [topics] if isinstance(topics, str) else list(topics)
 
 
-def _duration_ns(duration: float) -> int:
-    if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+def _duration_ns(duration: Any) -> int:
+    if isinstance(duration, bool) or not isinstance(duration, numbers.Real):
         raise TypeError("duration must be a positive number")
-    if not math.isfinite(duration):
+    if isinstance(duration, numbers.Integral):
+        step = int(duration) * 1_000_000_000
+        if not 0 < step <= _MAX_INT64:
+            raise ValueError(
+                "duration must be positive and within int64 nanosecond range"
+            )
+        return step
+    val = float(duration)
+    if not math.isfinite(val):
         raise ValueError("duration must be positive and finite")
-    scaled = duration * 1e9
-    if not 0 < scaled <= _MAX_INT64:
+    if val <= 0:
+        raise ValueError("duration must be positive")
+    scaled = val * 1e9
+    if scaled > _MAX_INT64:
         raise ValueError("duration must be positive and within int64 nanosecond range")
     step = round(scaled)
-    if step <= 0 or step > _MAX_INT64:
-        raise ValueError("duration must be positive")
+    if step <= 0:
+        raise ValueError("duration must be positive (at least 1 nanosecond)")
     return step
 
 
@@ -726,18 +737,18 @@ class McapSlice(DataModel):
             allow_full_scan=self.allow_full_scan,
         )
 
-    def windows(self, duration: float) -> list["McapSlice"]:
-        """Split this `[start, end)` slice into `duration`-second windows."""
+    def windows(self, duration: float) -> Iterator["McapSlice"]:
+        """Yield `duration`-second windows covering this `[start, end)` slice."""
         step = _duration_ns(duration)
-        if self.end <= self.start:
-            return []
-        return [
-            McapSlice(
-                mcap=self.mcap,
-                start=start,
-                end=min(start + step, self.end),
-                topics=list(self.topics),
-                allow_full_scan=self.allow_full_scan,
-            )
-            for start in range(self.start, self.end, step)
-        ]
+
+        def _iter() -> Iterator["McapSlice"]:
+            for start in range(self.start, self.end, step):
+                yield McapSlice(
+                    mcap=self.mcap,
+                    start=start,
+                    end=min(start + step, self.end),
+                    topics=list(self.topics),
+                    allow_full_scan=self.allow_full_scan,
+                )
+
+        return _iter()

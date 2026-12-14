@@ -680,6 +680,10 @@ def test_mcap_slice_v2_reads_saved_v1_schema_without_allow_full_scan(
 
 
 def test_mcap_slice_windows(tmp_dir, test_session):
+    import numpy as np
+
+    from datachain.lib.mcap import _duration_ns
+
     mcap = make_mcap_file(tmp_dir, test_session, "win.mcap", build_mcap())
     ep = McapSlice(
         mcap=mcap,
@@ -688,20 +692,36 @@ def test_mcap_slice_windows(tmp_dir, test_session):
         topics=["/a"],
         allow_full_scan=True,
     )
-    wins = ep.windows(2)
+    it = ep.windows(2)
+    assert iter(it) is it  # lazy iterator
+    wins = list(it)
     assert [(w.start - T0, w.end - T0) for w in wins] == [
         (0, 2 * SEC),
         (2 * SEC, 4 * SEC),
         (4 * SEC, 5 * SEC),
     ]
     assert all(w.topics == ["/a"] and w.allow_full_scan for w in wins)
-    assert McapSlice(mcap=mcap, start=T0, end=T0).windows(2) == []
+    assert list(McapSlice(mcap=mcap, start=T0, end=T0).windows(2)) == []
 
+    # Exact integer arithmetic and NumPy real scalars.
+    assert _duration_ns(9_223_372_035) == 9_223_372_035_000_000_000
+    assert _duration_ns(np.int64(2)) == 2 * SEC
+    assert _duration_ns(np.float32(0.5)) == SEC // 2
+
+    # Validation runs eagerly on .windows() call, not on first next().
     with pytest.raises(TypeError, match="duration must be a positive number"):
         ep.windows(True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="duration must be a positive number"):
+        ep.windows(np.bool_(True))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="duration must be positive"):
         ep.windows(0)
+    with pytest.raises(ValueError, match="duration must be positive"):
+        ep.windows(-0.5)
+    with pytest.raises(ValueError, match="at least 1 nanosecond"):
+        ep.windows(1e-10)
     with pytest.raises(ValueError, match="duration must be positive and finite"):
         ep.windows(float("inf"))
     with pytest.raises(ValueError, match="int64 nanosecond range"):
         ep.windows(1e12)
+    with pytest.raises(ValueError, match="int64 nanosecond range"):
+        ep.windows(10**400)

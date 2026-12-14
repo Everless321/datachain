@@ -242,7 +242,11 @@ import datachain as dc
 # joint states are logged at 15 Hz; find logs that recorded less
 joints = dc.read_mcap("s3://bucket/logs/", topics="/joint_states")
 hz = dc.C("summary.messages") / dc.C("summary.duration")
-dropped = joints.mutate(hz=hz).filter(dc.C("hz") < 14)
+dropped = (
+    joints.filter(dc.C("summary.duration") > 0)
+    .mutate(hz=hz)
+    .filter(dc.C("hz") < 14)
+)
 ```
 
 ```python
@@ -277,7 +281,7 @@ fast = speeds.filter(dc.C("speed") > 2.0)
 
 Times are nanoseconds.
 
-Unfinalized files without a complete summary stay in the chain with `summary=None` (pass `allow_full_scan=True` to scan them from the start). Windows seek only in files with chunk indexes (the MCAP writers' default); a file without them is read whole for every window, so process it in one pass per file with `mcap.messages(topics)` on the rows of `dc.read_mcap(path)`.
+Unfinalized files without a complete summary stay in the chain with `summary=None` in default mode (with `duration=`, they yield no windows). Pass `allow_full_scan=True` to scan them from the start (or `mcap.messages(topics, allow_full_scan=True)` when reading messages in one pass). Windows seek only in files with chunk indexes (the MCAP writers' default); a file without them is read whole for every window, so process it in one pass per file with `mcap.messages(topics)` on the rows of `dc.read_mcap(path)`.
 
 **Custom episodes or intervals** compose cleanly from `mcap.metadata()` (or a joined sidecar table) using `dc.McapSlice` and `.windows(duration)`:
 
@@ -294,8 +298,14 @@ def episode_windows(mcap: dc.McapFile):
             yield rec.metadata.get("task"), win
 
 
-windows = dc.read_mcap("s3://bucket/logs/").gen(
-    episode_windows, params=["mcap"], output={"task": str | None, "mcap": dc.McapSlice}
+windows = (
+    dc.read_mcap("s3://bucket/logs/")
+    .settings(prefetch=0)
+    .gen(
+        episode_windows,
+        params=["mcap"],
+        output={"task": str | None, "mcap": dc.McapSlice},
+    )
 )
 ```
 
