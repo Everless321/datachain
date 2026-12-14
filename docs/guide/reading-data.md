@@ -243,9 +243,7 @@ import datachain as dc
 joints = dc.read_mcap("s3://bucket/logs/", topics="/joint_states")
 hz = dc.C("summary.messages") / dc.C("summary.duration")
 dropped = (
-    joints.filter(dc.C("summary.duration") > 0)
-    .mutate(hz=hz)
-    .filter(dc.C("hz") < 14)
+    joints.filter(dc.C("summary.duration") > 0).mutate(hz=hz).filter(dc.C("hz") < 14)
 )
 ```
 
